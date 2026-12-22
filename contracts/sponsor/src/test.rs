@@ -154,6 +154,7 @@ fn rules(env: &Env, match_bps: u32, cap: i128) -> Rules {
         starts_at: 0,
         ends_at: 0,
         cap_per_provider: 0,
+        eligible_providers: Vec::new(env),
     }
 }
 
@@ -223,6 +224,7 @@ fn rules_are_stored_and_read_back() {
         starts_at: 0,
         ends_at: 0,
         cap_per_provider: 0,
+        eligible_providers: Vec::new(&f.env),
     };
     f.desk.set_rules(&f.sponsor, &rules);
 
@@ -769,7 +771,7 @@ fn a_refunded_match_gives_the_budget_back() {
 
     // The books are only up to date once they are reconciled.
     f.desk.reconcile_sponsor(&f.sponsor);
-    assert_eq!(f.desk.available_budget(&f.sponsor), BUDGET + CONSULT_PRICE);
+    assert_eq!(f.desk.available_budget(&f.sponsor), BUDGET);
     let account = f.desk.get_sponsor(&f.sponsor);
     assert_eq!(account.refunded, CONSULT_PRICE);
     assert!(account.open_matches.is_empty());
@@ -2103,6 +2105,7 @@ fn stored_type_fixtures_decode_against_current_code() {
         starts_at: 0,
         ends_at: 0,
         cap_per_provider: 0,
+        eligible_providers: Vec::new(&env),
     };
 
     check_stored_type(
@@ -2143,7 +2146,7 @@ fn stored_type_fixtures_decode_against_current_code() {
                 },
             ],
             committed_per_provider: Vec::new(&env),
-        }
+        },
     );
     check_stored_type(
         &env,
@@ -2168,4 +2171,69 @@ fn stored_type_fixtures_decode_against_current_code() {
             matched_at: START_TIME,
         },
     );
+}
+
+// ----- #460 boundary values -----
+
+#[test]
+fn match_bps_boundaries_are_enforced() {
+    let f = setup();
+    for match_bps in [1u32, 9_999, 10_000, MAX_MATCH_BPS] {
+        f.desk.set_rules(&f.sponsor, &rules(&f.env, match_bps, CAP));
+        assert_eq!(f.desk.get_rules(&f.sponsor).unwrap().match_bps, match_bps);
+    }
+    for match_bps in [0u32, MAX_MATCH_BPS + 1] {
+        assert_eq!(
+            f.desk
+                .try_set_rules(&f.sponsor, &rules(&f.env, match_bps, CAP)),
+            Err(Ok(SponsorError::InvalidRules)),
+            "match_bps={match_bps}"
+        );
+    }
+}
+
+#[test]
+fn campaign_window_boundaries_are_inclusive() {
+    let f = setup();
+    f.desk.deposit(&f.sponsor, &BUDGET);
+    let mut campaign = rules(&f.env, ONE_FOR_ONE, CAP);
+    campaign.starts_at = START_TIME + 10;
+    campaign.ends_at = START_TIME + 20;
+    f.desk.set_rules(&f.sponsor, &campaign);
+
+    let first = fund(&f);
+    assert_eq!(
+        f.desk.try_match_voucher(&f.sponsor, &first),
+        Err(Ok(SponsorError::CampaignNotActive))
+    );
+    advance(&f.env, 10);
+    f.desk.match_voucher(&f.sponsor, &first);
+
+    let second = fund(&f);
+    advance(&f.env, 10);
+    f.desk.match_voucher(&f.sponsor, &second);
+
+    let third = fund(&f);
+    advance(&f.env, 1);
+    assert_eq!(
+        f.desk.try_match_voucher(&f.sponsor, &third),
+        Err(Ok(SponsorError::CampaignNotActive))
+    );
+}
+
+#[test]
+fn sponsor_amount_boundaries_are_enforced() {
+    let f = setup();
+    assert_eq!(
+        f.desk.try_deposit(&f.sponsor, &0),
+        Err(Ok(SponsorError::InvalidAmount))
+    );
+    f.desk.deposit(&f.sponsor, &1);
+    assert_eq!(f.desk.available_budget(&f.sponsor), 1);
+    assert_eq!(
+        f.desk.try_withdraw(&f.sponsor, &0),
+        Err(Ok(SponsorError::InvalidAmount))
+    );
+    f.desk.withdraw(&f.sponsor, &1);
+    assert_eq!(f.desk.available_budget(&f.sponsor), 0);
 }

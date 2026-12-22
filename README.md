@@ -321,6 +321,8 @@ KEEPER_SECRET=<funded account seed> npm run keeper -- --watch
 | `create_voucher_at_price(funder, beneficiary_ref, provider, service_code, amount, expires_at, expected_price)` | funder | Same, but fails with `PriceChanged` if the registry price moved since the quote |
 | `reduce_amount(funder, voucher_id, new_amount)` | funder | Returns an overpayment to the funder while the voucher is still `Funded` |
 | `claim(provider, voucher_id)` | provider | Marks the patient as presented |
+| `release_claim(provider, voucher_id)` | provider | Returns a claimed voucher to `Funded` |
+| `set_presence_threshold(admin, threshold)` | admin | Requires a presence commitment above the threshold; 0 disables it |
 | `attest(attester, voucher_id)` | attester | Confirms delivery; opens the dispute window |
 | `dispute(funder, voucher_id, reason_code)` | funder | Contests before the window closes |
 | `settle(voucher_id)` | none | Releases escrow once the window closes |

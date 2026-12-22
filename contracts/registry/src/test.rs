@@ -2609,3 +2609,36 @@ fn non_admin_cannot_manage_categories() {
     assert!(f.client.try_add_category(&stranger, &1u32, &label).is_err());
     assert!(f.client.try_set_category_gate(&stranger, &true).is_err());
 }
+
+// ----- #460 boundary values -----
+
+#[test]
+fn registry_numeric_boundaries_are_accepted_or_rejected_exactly() {
+    let f = setup();
+    let provider = register_active_provider(&f);
+    let label = String::from_str(&f.env, "Boundary service");
+
+    assert_eq!(
+        f.client
+            .try_upsert_service(&provider, &101u32, &label, &0i128)
+            .err()
+            .unwrap()
+            .unwrap(),
+        RegistryError::InvalidPrice
+    );
+    f.client.upsert_service(&provider, &101u32, &label, &1i128);
+    assert_eq!(f.client.get_service_price(&provider, &101u32), 1);
+    f.client
+        .upsert_service(&provider, &102u32, &label, &i128::MAX);
+    assert_eq!(f.client.get_service_price(&provider, &102u32), i128::MAX);
+
+    f.client.set_capacity(&provider, &0u32);
+    assert_eq!(f.client.get_capacity(&provider), 0);
+    f.client.set_capacity(&provider, &u32::MAX);
+    assert_eq!(f.client.get_capacity(&provider), u32::MAX);
+
+    f.client.add_category(&f.admin, &0u32, &label);
+    f.client.add_category(&f.admin, &u32::MAX, &label);
+    assert!(f.client.is_category_active(&0u32));
+    assert!(f.client.is_category_active(&u32::MAX));
+}
