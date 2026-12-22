@@ -2642,3 +2642,406 @@ fn registry_numeric_boundaries_are_accepted_or_rejected_exactly() {
     assert!(f.client.is_category_active(&0u32));
     assert!(f.client.is_category_active(&u32::MAX));
 }
+
+// ----- coverage: repaired paths (#507) -----
+
+fn long_string(env: &Env, len: usize) -> String {
+    String::from_str(env, &"x".repeat(len))
+}
+
+#[test]
+fn registration_and_update_reject_bad_names_and_countries() {
+    let f = setup();
+    let owner = Address::generate(&f.env);
+    let clinic = String::from_str(&f.env, "Clinic");
+    let ng = String::from_str(&f.env, "NG");
+
+    assert_eq!(
+        f.client.try_register_provider(
+            &owner,
+            &String::from_str(&f.env, ""),
+            &ng,
+            &ProviderCategory::Clinic,
+        ),
+        Err(Ok(RegistryError::EmptyName))
+    );
+    assert_eq!(
+        f.client.try_register_provider(
+            &owner,
+            &long_string(&f.env, 65),
+            &ng,
+            &ProviderCategory::Clinic,
+        ),
+        Err(Ok(RegistryError::ValueTooLong))
+    );
+    for country in ["ng", "N1", "NGA", "N"] {
+        assert_eq!(
+            f.client.try_register_provider(
+                &owner,
+                &clinic,
+                &String::from_str(&f.env, country),
+                &ProviderCategory::Clinic,
+            ),
+            Err(Ok(RegistryError::InvalidCountry)),
+            "country {country:?} must be refused"
+        );
+    }
+
+    activate(&f, &owner);
+    assert_eq!(
+        f.client
+            .try_update_provider(&owner, &String::from_str(&f.env, ""), &ng),
+        Err(Ok(RegistryError::EmptyName))
+    );
+    assert_eq!(
+        f.client
+            .try_update_provider(&owner, &long_string(&f.env, 65), &ng),
+        Err(Ok(RegistryError::ValueTooLong))
+    );
+    assert_eq!(
+        f.client
+            .try_update_provider(&owner, &clinic, &String::from_str(&f.env, "ke")),
+        Err(Ok(RegistryError::InvalidCountry))
+    );
+    // The stored record is untouched by the refused updates.
+    assert_eq!(f.client.get_provider_country(&owner), ng);
+    assert_eq!(
+        f.client.get_provider_country(&Address::generate(&f.env)),
+        String::from_str(&f.env, ""),
+        "an unregistered provider has no country"
+    );
+}
+
+#[test]
+fn service_and_category_labels_are_validated() {
+    let f = setup();
+    let provider = register_active_provider(&f);
+
+    assert_eq!(
+        f.client
+            .try_upsert_service(&provider, &101u32, &String::from_str(&f.env, ""), &100i128),
+        Err(Ok(RegistryError::EmptyName))
+    );
+    assert_eq!(
+        f.client
+            .try_upsert_service(&provider, &101u32, &long_string(&f.env, 49), &100i128),
+        Err(Ok(RegistryError::ValueTooLong))
+    );
+    assert_eq!(
+        f.client
+            .try_add_category(&f.admin, &777u32, &String::from_str(&f.env, "")),
+        Err(Ok(RegistryError::EmptyName))
+    );
+    assert_eq!(
+        f.client
+            .try_add_category(&f.admin, &777u32, &long_string(&f.env, 49)),
+        Err(Ok(RegistryError::ValueTooLong))
+    );
+
+    f.client
+        .add_category(&f.admin, &777u32, &String::from_str(&f.env, "Dental"));
+    f.client.deprecate_category(&f.admin, &777u32);
+    assert!(!f.client.is_category_active(&777u32));
+    assert_eq!(
+        f.client.try_deprecate_category(&f.admin, &777u32),
+        Err(Ok(RegistryError::CategoryDeprecated)),
+        "deprecating twice is refused"
+    );
+}
+
+#[test]
+fn country_index_swap_and_pop_keeps_the_other_clinics() {
+    let f = setup();
+    let first = register_active_provider(&f);
+    let second = register_active_provider(&f);
+    let third = register_active_provider(&f);
+    let fourth = register_active_provider(&f);
+    let ng = String::from_str(&f.env, "NG");
+    let ke = String::from_str(&f.env, "KE");
+    assert_eq!(f.client.providers_in(&ng, &0u32, &10u32).len(), 4);
+
+    // The first clinic moves country: the last NG entry swaps into its slot.
+    f.client
+        .update_provider(&first, &String::from_str(&f.env, "Moved Clinic"), &ke);
+    let remaining = f.client.providers_in(&ng, &0u32, &10u32);
+    assert_eq!(remaining.len(), 3);
+    for provider in [&second, &third, &fourth] {
+        assert!(remaining.iter().any(|p| &p.owner == provider));
+    }
+    assert_eq!(f.client.providers_in(&ke, &0u32, &10u32).len(), 1);
+
+    // Suspending a non-last entry swaps the last one into its place.
+    f.client
+        .set_provider_status(&f.admin, &second, &ProviderStatus::Suspended, &REASON_FRAUD);
+    let remaining = f.client.providers_in(&ng, &0u32, &10u32);
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|p| p.owner == third));
+    assert!(remaining.iter().any(|p| p.owner == fourth));
+
+    // Retiring a non-last entry does the same through `retire`.
+    f.client.retire(&fourth, &REASON_CLOSED);
+    let remaining = f.client.providers_in(&ng, &0u32, &10u32);
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining.iter().any(|p| p.owner == third));
+}
+
+#[test]
+fn removing_a_non_last_attester_keeps_the_rest_listed() {
+    let f = setup();
+    let first = Address::generate(&f.env);
+    let second = Address::generate(&f.env);
+    let third = Address::generate(&f.env);
+    for attester in [&first, &second, &third] {
+        f.client.add_attester(&f.admin, attester);
+    }
+
+    f.client.remove_attester(&f.admin, &first);
+    let listed = f.client.list_attesters(&0u32, &10u32);
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&second));
+    assert!(listed.contains(&third));
+    assert!(!f.client.is_attester(&first));
+}
+
+#[test]
+fn negative_registration_deposit_is_refused() {
+    let f = setup();
+    let token = Address::generate(&f.env);
+    let fee_account = Address::generate(&f.env);
+    assert_eq!(
+        f.client
+            .try_set_registration_deposit(&f.admin, &token, &-1i128, &fee_account),
+        Err(Ok(RegistryError::InvalidDepositAmount))
+    );
+    assert_eq!(f.client.registration_deposit(), None);
+}
+
+#[test]
+fn deposit_against_a_non_token_address_fails_registration() {
+    let f = setup();
+    // The registry itself is not a token: the balance call cannot succeed,
+    // so registration must refuse rather than record a deposit never paid.
+    let not_a_token = f.client.address.clone();
+    let fee_account = Address::generate(&f.env);
+    f.client
+        .set_registration_deposit(&f.admin, &not_a_token, &1_000i128, &fee_account);
+
+    let owner = Address::generate(&f.env);
+    assert_eq!(
+        f.client.try_register_provider(
+            &owner,
+            &String::from_str(&f.env, "Clinic"),
+            &String::from_str(&f.env, "NG"),
+            &ProviderCategory::Clinic,
+        ),
+        Err(Ok(RegistryError::TokenTransferFailed))
+    );
+    assert!(!f.client.is_active_provider(&owner));
+}
+
+/// A token that can be told to skim one unit off every transfer or to fail
+/// transfers outright, so the registry's exact-movement checks can be
+/// exercised against a token that does not deliver what it was asked to.
+mod skim_token {
+    use soroban_sdk::{
+        contract, contracterror, contractimpl, contracttype, Address, Env, MuxedAddress,
+    };
+
+    #[contracterror]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u32)]
+    pub enum Error {
+        Refused = 1,
+    }
+
+    #[contracttype]
+    enum Key {
+        Balance(Address),
+        Skim,
+        Fail,
+    }
+
+    #[contract]
+    pub struct SkimToken;
+
+    #[contractimpl]
+    impl SkimToken {
+        pub fn mint(env: Env, to: Address, amount: i128) {
+            let balance = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(to), &(balance + amount));
+        }
+
+        pub fn set_skim(env: Env, skim: bool) {
+            env.storage().instance().set(&Key::Skim, &skim);
+        }
+
+        pub fn set_fail(env: Env, fail: bool) {
+            env.storage().instance().set(&Key::Fail, &fail);
+        }
+
+        pub fn balance(env: Env, id: Address) -> i128 {
+            env.storage()
+                .persistent()
+                .get(&Key::Balance(id))
+                .unwrap_or(0)
+        }
+
+        pub fn transfer(
+            env: Env,
+            from: Address,
+            to: MuxedAddress,
+            amount: i128,
+        ) -> Result<(), Error> {
+            from.require_auth();
+            if env.storage().instance().get(&Key::Fail).unwrap_or(false) {
+                return Err(Error::Refused);
+            }
+            let skim: bool = env.storage().instance().get(&Key::Skim).unwrap_or(false);
+            let delivered = if skim { amount - 1 } else { amount };
+            let from_balance = Self::balance(env.clone(), from.clone());
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(from), &(from_balance - amount));
+            let to = to.address();
+            let to_balance = Self::balance(env.clone(), to.clone());
+            env.storage()
+                .persistent()
+                .set(&Key::Balance(to), &(to_balance + delivered));
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn skimmed_or_refused_deposit_transfers_are_rejected() {
+    use skim_token::{SkimToken, SkimTokenClient};
+
+    let f = setup();
+    let token_addr = f.env.register(SkimToken, ());
+    let token = SkimTokenClient::new(&f.env, &token_addr);
+    let fee_account = Address::generate(&f.env);
+    f.client
+        .set_registration_deposit(&f.admin, &token_addr, &1_000i128, &fee_account);
+
+    // A token that delivers one unit short: registration refuses and the
+    // provider is not recorded.
+    let owner = Address::generate(&f.env);
+    token.mint(&owner, &10_000i128);
+    token.set_skim(&true);
+    assert_eq!(
+        f.client.try_register_provider(
+            &owner,
+            &String::from_str(&f.env, "Clinic"),
+            &String::from_str(&f.env, "NG"),
+            &ProviderCategory::Clinic,
+        ),
+        Err(Ok(RegistryError::TokenAmountMismatch))
+    );
+
+    // A token that refuses the transfer outright.
+    token.set_skim(&false);
+    token.set_fail(&true);
+    assert_eq!(
+        f.client.try_register_provider(
+            &owner,
+            &String::from_str(&f.env, "Clinic"),
+            &String::from_str(&f.env, "NG"),
+            &ProviderCategory::Clinic,
+        ),
+        Err(Ok(RegistryError::TokenTransferFailed))
+    );
+
+    // Honest token: registration holds the deposit.
+    token.set_fail(&false);
+    f.client.register_provider(
+        &owner,
+        &String::from_str(&f.env, "Clinic"),
+        &String::from_str(&f.env, "NG"),
+        &ProviderCategory::Clinic,
+    );
+    assert_eq!(token.balance(&owner), 9_000);
+    assert_eq!(token.balance(&f.client.address), 1_000);
+
+    // Activation cannot return a skimmed deposit: the status change reverts
+    // and the deposit stays held.
+    token.set_skim(&true);
+    assert_eq!(
+        f.client.try_set_provider_status(
+            &f.admin,
+            &owner,
+            &ProviderStatus::Active,
+            &REASON_VERIFIED,
+        ),
+        Err(Ok(RegistryError::TokenAmountMismatch))
+    );
+    assert_eq!(
+        f.client.get_provider(&owner).status,
+        ProviderStatus::Pending
+    );
+
+    // Nor one the token refuses to move.
+    token.set_skim(&false);
+    token.set_fail(&true);
+    assert_eq!(
+        f.client.try_set_provider_status(
+            &f.admin,
+            &owner,
+            &ProviderStatus::Suspended,
+            &REASON_FRAUD,
+        ),
+        Err(Ok(RegistryError::TokenTransferFailed))
+    );
+    assert_eq!(
+        f.client.get_provider(&owner).status,
+        ProviderStatus::Pending
+    );
+
+    // Honest again: activation returns the full deposit.
+    token.set_fail(&false);
+    f.client
+        .set_provider_status(&f.admin, &owner, &ProviderStatus::Active, &REASON_VERIFIED);
+    assert_eq!(token.balance(&owner), 10_000);
+    assert_eq!(token.balance(&f.client.address), 0);
+}
+
+#[test]
+fn listings_skip_missing_index_entries() {
+    let f = setup();
+    let first = register_active_provider(&f);
+    let second = register_active_provider(&f);
+    let attester = Address::generate(&f.env);
+    f.client.add_attester(&f.admin, &attester);
+
+    // Simulate archived index entries: counts still say the entries exist,
+    // but the slots are gone. Listings must skip them, not trap.
+    f.env.as_contract(&f.client.address, || {
+        f.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::ProviderAt(0));
+        f.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::CountryAt(
+                String::from_str(&f.env, "NG"),
+                0,
+            ));
+        f.env
+            .storage()
+            .persistent()
+            .remove(&crate::DataKey::AttesterAt(0));
+    });
+
+    let listed = f.client.list_providers(&0u32, &10u32);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed.get_unchecked(0).owner, second);
+    let in_country = f
+        .client
+        .providers_in(&String::from_str(&f.env, "NG"), &0u32, &10u32);
+    assert_eq!(in_country.len(), 1);
+    assert_eq!(in_country.get_unchecked(0).owner, second);
+    assert_eq!(f.client.list_attesters(&0u32, &10u32).len(), 0);
+    let _ = first;
+}

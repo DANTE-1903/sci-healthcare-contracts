@@ -2237,3 +2237,234 @@ fn sponsor_amount_boundaries_are_enforced() {
     f.desk.withdraw(&f.sponsor, &1);
     assert_eq!(f.desk.available_budget(&f.sponsor), 0);
 }
+
+// ----- coverage: repaired paths (#507) -----
+
+#[test]
+fn sponsor_account_before_eligible_providers_still_decodes() {
+    use soroban_sdk::{IntoVal, Map, Symbol, Val};
+
+    let f = setup();
+    let env = &f.env;
+    // The pre-`eligible_providers` layout, written the way an older
+    // deployment left it: named-struct maps without the appended field.
+    let mut old_rules: Map<Symbol, Val> = Map::new(env);
+    old_rules.set(Symbol::new(env, "match_bps"), ONE_FOR_ONE.into_val(env));
+    old_rules.set(Symbol::new(env, "cap_per_voucher"), CAP.into_val(env));
+    old_rules.set(Symbol::new(env, "min_voucher_amount"), 0i128.into_val(env));
+    old_rules.set(Symbol::new(env, "min_voucher_age_secs"), 0u64.into_val(env));
+    old_rules.set(
+        Symbol::new(env, "eligible_countries"),
+        Vec::<String>::new(env).into_val(env),
+    );
+    old_rules.set(
+        Symbol::new(env, "eligible_service_codes"),
+        Vec::<u32>::new(env).into_val(env),
+    );
+    old_rules.set(Symbol::new(env, "starts_at"), 0u64.into_val(env));
+    old_rules.set(Symbol::new(env, "ends_at"), 0u64.into_val(env));
+    old_rules.set(Symbol::new(env, "cap_per_provider"), 0i128.into_val(env));
+
+    let mut old_account: Map<Symbol, Val> = Map::new(env);
+    old_account.set(Symbol::new(env, "sponsor"), f.sponsor.clone().into_val(env));
+    old_account.set(Symbol::new(env, "deposited"), BUDGET.into_val(env));
+    old_account.set(Symbol::new(env, "committed"), 0i128.into_val(env));
+    old_account.set(Symbol::new(env, "refunded"), 0i128.into_val(env));
+    old_account.set(Symbol::new(env, "withdrawn"), 0i128.into_val(env));
+    old_account.set(Symbol::new(env, "rules"), old_rules.into_val(env));
+    old_account.set(
+        Symbol::new(env, "open_matches"),
+        Vec::<crate::OpenMatch>::new(env).into_val(env),
+    );
+    old_account.set(
+        Symbol::new(env, "committed_per_provider"),
+        Vec::<(Address, i128)>::new(env).into_val(env),
+    );
+
+    f.env.as_contract(&f.desk_addr, || {
+        f.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Sponsor(f.sponsor.clone()), &old_account);
+    });
+
+    let account = f.desk.get_sponsor(&f.sponsor);
+    assert_eq!(account.deposited, BUDGET);
+    assert_eq!(account.rules.match_bps, ONE_FOR_ONE);
+    assert_eq!(account.rules.cap_per_voucher, CAP);
+    assert!(
+        account.rules.eligible_providers.is_empty(),
+        "an old account has no provider restriction"
+    );
+    assert_eq!(f.desk.available_budget(&f.sponsor), BUDGET);
+}
+
+#[test]
+fn match_rejects_a_provider_outside_the_eligible_list() {
+    let f = setup();
+    f.desk.deposit(&f.sponsor, &BUDGET);
+    let mut restricted = rules(&f.env, ONE_FOR_ONE, CAP);
+    restricted.eligible_providers = vec![&f.env, Address::generate(&f.env)];
+    f.desk.set_rules(&f.sponsor, &restricted);
+
+    let original = fund(&f);
+    assert_eq!(
+        f.desk.try_match_voucher(&f.sponsor, &original),
+        Err(Ok(SponsorError::ProviderNotEligible))
+    );
+    assert_eq!(f.desk.available_budget(&f.sponsor), BUDGET);
+}
+
+#[test]
+fn per_provider_cap_refuses_the_match_that_would_cross_it() {
+    let f = setup();
+    f.desk.deposit(&f.sponsor, &BUDGET);
+    let mut capped = rules(&f.env, ONE_FOR_ONE, CAP);
+    // One consult fits under the cap; a second for the same clinic does not.
+    capped.cap_per_provider = CONSULT_PRICE + CONSULT_PRICE / 2;
+    f.desk.set_rules(&f.sponsor, &capped);
+
+    let first = fund(&f);
+    f.desk.match_voucher(&f.sponsor, &first);
+    let second = fund(&f);
+    assert_eq!(
+        f.desk.try_match_voucher(&f.sponsor, &second),
+        Err(Ok(SponsorError::CapExceeded))
+    );
+    assert_eq!(
+        f.desk.available_budget(&f.sponsor),
+        BUDGET - CONSULT_PRICE,
+        "the refused match spent nothing"
+    );
+}
+
+#[test]
+fn rules_with_negative_provider_cap_or_inverted_campaign_are_rejected() {
+    let f = setup();
+
+    let mut bad = rules(&f.env, ONE_FOR_ONE, CAP);
+    bad.cap_per_provider = -1;
+    assert_eq!(
+        f.desk.try_set_rules(&f.sponsor, &bad),
+        Err(Ok(SponsorError::InvalidRules))
+    );
+
+    let mut bad = rules(&f.env, ONE_FOR_ONE, CAP);
+    bad.starts_at = START_TIME + DAY;
+    bad.ends_at = START_TIME;
+    assert_eq!(
+        f.desk.try_set_rules(&f.sponsor, &bad),
+        Err(Ok(SponsorError::InvalidRules))
+    );
+}
+
+#[test]
+fn reconcile_keeps_a_match_the_voucher_contract_no_longer_knows() {
+    let f = setup();
+    f.desk.deposit(&f.sponsor, &BUDGET);
+    f.desk
+        .set_rules(&f.sponsor, &rules(&f.env, ONE_FOR_ONE, CAP));
+
+    // An open match pointing at a voucher id that does not exist: reconcile
+    // must keep it open rather than guessing the money came back.
+    let mut account = f.desk.get_sponsor(&f.sponsor);
+    account.open_matches.push_back(crate::OpenMatch {
+        matched_voucher_id: 999_999,
+        amount: CONSULT_PRICE,
+    });
+    f.env.as_contract(&f.desk_addr, || {
+        f.env
+            .storage()
+            .persistent()
+            .set(&crate::DataKey::Sponsor(f.sponsor.clone()), &account);
+    });
+
+    f.desk.reconcile_sponsor(&f.sponsor);
+    let after = f.desk.get_sponsor(&f.sponsor);
+    assert_eq!(after.open_matches.len(), 1);
+    assert_eq!(after.refunded, 0);
+}
+
+#[test]
+fn two_matches_for_one_clinic_and_a_partial_refund_reconcile() {
+    let f = setup();
+    f.desk.deposit(&f.sponsor, &BUDGET);
+    let mut capped = rules(&f.env, ONE_FOR_ONE, CAP);
+    capped.cap_per_provider = 2 * CONSULT_PRICE;
+    f.desk.set_rules(&f.sponsor, &capped);
+
+    let first = fund(&f);
+    let matched_first = f.desk.match_voucher(&f.sponsor, &first);
+    let second = fund(&f);
+    f.desk.match_voucher(&f.sponsor, &second);
+    assert_eq!(
+        f.desk.available_budget(&f.sponsor),
+        BUDGET - 2 * CONSULT_PRICE
+    );
+
+    // The first matching voucher expires unclaimed and is refunded; the
+    // second is still open, so only half the committed value comes back.
+    advance(&f.env, 31 * DAY);
+    f.voucher.refund(&matched_first);
+    f.desk.reconcile_sponsor(&f.sponsor);
+
+    let account = f.desk.get_sponsor(&f.sponsor);
+    assert_eq!(account.refunded, CONSULT_PRICE);
+    assert_eq!(account.open_matches.len(), 1);
+    assert_eq!(
+        account.committed_per_provider.get(0),
+        Some((f.provider.clone(), CONSULT_PRICE)),
+        "one match for this clinic is still committed"
+    );
+    assert_eq!(f.desk.available_budget(&f.sponsor), BUDGET - CONSULT_PRICE);
+}
+
+#[test]
+fn per_provider_committed_tracking_keeps_other_clinics() {
+    let f = setup();
+    let other = Address::generate(&f.env);
+    let mut account = f.desk.get_sponsor(&f.sponsor);
+
+    crate::storage::add_committed_for_provider(
+        &mut account,
+        &f.env,
+        f.provider.clone(),
+        CONSULT_PRICE,
+    )
+    .unwrap();
+    crate::storage::add_committed_for_provider(&mut account, &f.env, other.clone(), 500).unwrap();
+    // Adding to an existing clinic rebuilds the list around the other entry.
+    crate::storage::add_committed_for_provider(
+        &mut account,
+        &f.env,
+        f.provider.clone(),
+        CONSULT_PRICE,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::storage::committed_for_provider(&account, &f.provider),
+        2 * CONSULT_PRICE
+    );
+    assert_eq!(
+        crate::storage::committed_for_provider(&account, &other),
+        500
+    );
+
+    // Reducing one clinic to zero removes only its entry.
+    crate::storage::reduce_committed_for_provider(
+        &mut account,
+        &f.env,
+        &f.provider,
+        2 * CONSULT_PRICE,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::storage::committed_for_provider(&account, &f.provider),
+        0
+    );
+    assert_eq!(
+        crate::storage::committed_for_provider(&account, &other),
+        500
+    );
+    assert_eq!(account.committed_per_provider.len(), 1);
+}

@@ -2379,3 +2379,29 @@ fn receipt_amount_boundaries_are_exact() {
         .client
         .verify_receipt_proof(&f.client.get_receipt_proof(&1u64)));
 }
+
+// ----- coverage: repaired paths (#507) -----
+
+#[test]
+fn proof_with_non_positive_amount_or_negative_split_does_not_verify() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    let proof = f.client.get_receipt_proof(&1u64);
+    assert!(f.client.verify_receipt_proof(&proof));
+
+    let mut bad = proof.clone();
+    bad.receipt.amount = 0;
+    bad.receipt.net = 0;
+    assert!(!f.client.verify_receipt_proof(&bad));
+
+    let mut bad = proof.clone();
+    bad.receipt.fee = -1;
+    bad.receipt.net = bad.receipt.amount + 1;
+    assert!(!f.client.verify_receipt_proof(&bad));
+
+    let mut bad = proof;
+    bad.receipt.net = -1;
+    bad.receipt.fee = bad.receipt.amount + 1;
+    assert!(!f.client.verify_receipt_proof(&bad));
+}
