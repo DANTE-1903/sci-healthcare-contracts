@@ -61,6 +61,8 @@ pub struct Rules {
     /// committed value per clinic and refuses matches that would exceed it.
     /// The cap is reduced when a matched voucher is refunded.
     pub cap_per_provider: i128,
+    /// The clinics that qualify. Empty means any clinic qualifies.
+    pub eligible_providers: Vec<Address>,
 }
 
 /// A match the sponsor has made whose matching voucher is still open.
@@ -212,6 +214,8 @@ pub enum SponsorError {
     CapExceeded = 26,
     /// There is no admin nomination waiting to be accepted.
     NoPendingAdmin = 27,
+    /// The sponsor's campaign has not started yet, or has ended.
+    CampaignNotActive = 28,
 }
 
 /// Maps the shared helpers' failures onto this contract's error numbers, so
