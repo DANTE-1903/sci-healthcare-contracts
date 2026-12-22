@@ -784,7 +784,7 @@ impl ReceiptBook {
         preimage.extend_from_slice(&receipt.beneficiary_ref.to_array());
         let provider = receipt.provider.to_string();
         let provider_bytes = provider.to_bytes();
-        let provider_len = u32::try_from(provider_bytes.len()).unwrap_or(u32::MAX);
+        let provider_len = provider_bytes.len();
         preimage.extend_from_slice(&provider_len.to_be_bytes());
         for byte in provider_bytes.iter() {
             preimage.push(byte);

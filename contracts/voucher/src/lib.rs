@@ -52,10 +52,11 @@ use soroban_sdk::{contract, contractimpl, token, Address, Bytes, BytesN, Env, St
 
 #[allow(unused_imports)]
 pub use events::{
-    AdminChanged, AdminProposed, AttestationCapChanged, DisputeResolved, DisputeResponded,
-    DisputeWindowBoundsChanged, EscrowCapChanged, Initialized, PresenceThresholdChanged,
-    VoucherAmountReduced, VoucherAttested, VoucherClaimed, VoucherCreated, VoucherDeclined,
-    VoucherDisputed, VoucherReassigned, VoucherRedirected, VoucherRefunded, VoucherSettled,
+    AdminChanged, AdminProposed, AttestationCapChanged, ClaimReleased, DisputeResolved,
+    DisputeResponded, DisputeWindowBoundsChanged, EscrowCapChanged, Initialized,
+    PresenceThresholdChanged, VoucherAmountReduced, VoucherAttested, VoucherClaimed,
+    VoucherCreated, VoucherDeclined, VoucherDisputed, VoucherReassigned, VoucherRedirected,
+    VoucherRefunded, VoucherSettled,
 };
 pub use interfaces::{ReceiptClient, RegistryClient};
 pub use types::{Config, DataKey, Exposure, Voucher, VoucherError, VoucherOptions, VoucherStatus};
@@ -64,9 +65,10 @@ use storage::{
     bump_next_id, decrease_open_escrow, extend_instance, has_config, increase_open_escrow,
     peek_next_id, read_attestation_cap, read_attestations, read_config, read_dispute_window_bounds,
     read_escrow_cap, read_exposure, read_open_escrow, read_options, read_pending_max_amount,
-    read_voucher, write_attestation_cap, write_attestations, write_config,
-    write_dispute_window_bounds, write_escrow_cap, write_exposure, write_options,
-    write_pending_max_amount, write_voucher,
+    read_presence_threshold, read_voucher, read_voucher_without_extend, write_attestation_cap,
+    write_attestations, write_config, write_dispute_window_bounds, write_escrow_cap,
+    write_exposure, write_options, write_pending_max_amount, write_presence_threshold,
+    write_voucher,
 };
 
 const BPS_DENOMINATOR: i128 = 10_000;
@@ -480,6 +482,34 @@ impl VoucherEscrow {
         Self::claim_voucher(&env, provider, voucher_id, Some(secret))
     }
 
+    /// Releases a claim, returning the voucher to `Funded`.
+    ///
+    /// A clinic that claimed a voucher it turns out it cannot serve yet can
+    /// hand it back without forcing the funder to dispute or wait out the
+    /// claim grace period. Only the named provider, and only while the
+    /// voucher is `Claimed`: once attested, care is recorded as delivered
+    /// and the dispute window governs. A presence commitment, if any, still
+    /// applies to the next claim.
+    pub fn release_claim(env: Env, provider: Address, voucher_id: u64) -> Result<(), VoucherError> {
+        provider.require_auth();
+        let mut voucher = read_voucher(&env, voucher_id)?;
+        if voucher.provider != provider {
+            return Err(VoucherError::NotAuthorized);
+        }
+        if voucher.status != VoucherStatus::Claimed {
+            return Err(VoucherError::InvalidStatus);
+        }
+        voucher.status = VoucherStatus::Funded;
+        voucher.claimed_at = 0;
+        write_voucher(&env, &mut voucher);
+        ClaimReleased {
+            provider,
+            voucher_id,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
     /// Declines a funded voucher the clinic cannot provide and returns the
     /// full amount to the funder.
     pub fn decline(
@@ -601,7 +631,7 @@ impl VoucherEscrow {
 
         voucher.status = VoucherStatus::Disputed;
         voucher.disputed_at = now;
-        write_voucher(&env, &voucher);
+        write_voucher(&env, &mut voucher);
 
         VoucherDisputed {
             funder,
@@ -883,6 +913,24 @@ impl VoucherEscrow {
         Ok(())
     }
 
+    /// Sets the value above which a voucher must carry a presence
+    /// commitment. `0` disables the protocol-level requirement.
+    pub fn set_presence_threshold(
+        env: Env,
+        admin: Address,
+        threshold: i128,
+    ) -> Result<(), VoucherError> {
+        let config = read_config(&env)?;
+        common::require_admin(&config.admin, &admin)?;
+        if threshold < 0 {
+            return Err(VoucherError::InvalidPresenceThreshold);
+        }
+        write_presence_threshold(&env, threshold);
+        extend_instance(&env);
+        PresenceThresholdChanged { admin, threshold }.publish(&env);
+        Ok(())
+    }
+
     /// Schedules a new maximum voucher amount at least 24 hours in advance.
     ///
     /// Replacing a pending change restarts the notice period. The active cap
@@ -1051,6 +1099,9 @@ impl VoucherEscrow {
     /// Fee and net payout for an amount, without mutating anything.
     /// Lets a client show the provider exactly what will land.
     pub fn quote(env: Env, amount: i128) -> Result<(i128, i128), VoucherError> {
+        if amount < 0 {
+            return Err(VoucherError::InvalidAmount);
+        }
         let config = read_config(&env)?;
         let fee = Self::fee_for(amount, config.fee_bps)?;
         Ok((fee, amount - fee))
@@ -1192,8 +1243,7 @@ impl VoucherEscrow {
             return Err(VoucherError::AmountBelowPrice);
         }
         let max_amount = price
-            .checked_mul(i128::from(MAX_OVERPAY_BPS))
-            .and_then(|overpayment| price.checked_add(overpayment / BPS_DENOMINATOR))
+            .checked_add(Self::bps_of(price, MAX_OVERPAY_BPS)?)
             .ok_or(VoucherError::MathOverflow)?;
         if amount > max_amount {
             return Err(VoucherError::AmountAboveMaxPrice);
@@ -1228,12 +1278,15 @@ impl VoucherEscrow {
             env,
             &provider,
             &Exposure {
-                vouchers: exposure.vouchers + 1,
+                vouchers: exposure
+                    .vouchers
+                    .checked_add(1)
+                    .ok_or(VoucherError::MathOverflow)?,
                 value: escrowed,
             },
         );
 
-        let id = bump_next_id(env);
+        let id = bump_next_id(env)?;
         let mut voucher = Voucher {
             id,
             funder: funder.clone(),
@@ -1380,11 +1433,22 @@ impl VoucherEscrow {
     }
 
     /// Share of `amount` in basis points, rounded down.
+    ///
+    /// Split into whole 10,000s and the remainder so the multiplication
+    /// cannot overflow for any non-negative `amount` and `bps` up to
+    /// 10,000: `i128::MAX` at the 1,000 bps fee cap has an exact fee even
+    /// though `amount * bps` does not fit. Truncation favours the provider.
     fn bps_of(amount: i128, bps: u32) -> Result<i128, VoucherError> {
-        amount
-            .checked_mul(bps as i128)
-            .ok_or(VoucherError::MathOverflow)?
-            .checked_div(BPS_DENOMINATOR)
+        if amount < 0 {
+            return Err(VoucherError::InvalidAmount);
+        }
+        let bps = i128::from(bps);
+        let whole = (amount / BPS_DENOMINATOR)
+            .checked_mul(bps)
+            .ok_or(VoucherError::MathOverflow)?;
+        let remainder = (amount % BPS_DENOMINATOR) * bps / BPS_DENOMINATOR;
+        whole
+            .checked_add(remainder)
             .ok_or(VoucherError::MathOverflow)
     }
 
@@ -1507,7 +1571,7 @@ impl VoucherEscrow {
         decrease_open_escrow(env, voucher.amount)?;
         Self::release_exposure(env, voucher);
 
-        Self::mint_receipt(env, config, voucher, voucher.amount)?;
+        Self::mint_receipt(env, config, voucher, voucher.amount, fee)?;
 
         VoucherSettled {
             provider: voucher.provider.clone(),
@@ -1560,8 +1624,30 @@ impl VoucherEscrow {
         // No care was paid for when the split sends everything back, so no
         // receipt is minted and the beneficiary's episode count stays put.
         if to_provider > 0 {
-            Self::mint_receipt(env, config, voucher, to_provider)?;
+            Self::mint_receipt(env, config, voucher, to_provider, fee)?;
         }
+        Ok(())
+    }
+
+    /// Mints the care receipt for a settled gross amount and its fee.
+    fn mint_receipt(
+        env: &Env,
+        config: &Config,
+        voucher: &Voucher,
+        gross: i128,
+        fee: i128,
+    ) -> Result<(), VoucherError> {
+        let net = gross.checked_sub(fee).ok_or(VoucherError::MathOverflow)?;
+        ReceiptClient::new(env, &config.receipt_book).mint(
+            &env.current_contract_address(),
+            &voucher.id,
+            &voucher.beneficiary_ref,
+            &voucher.provider,
+            &voucher.service_code,
+            &gross,
+            &fee,
+            &net,
+        );
         Ok(())
     }
 

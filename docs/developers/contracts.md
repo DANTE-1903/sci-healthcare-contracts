@@ -447,6 +447,7 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | `reassign` | `funder` |
 | `claim` | `provider` |
 | `claim_with_proof` | `provider` |
+| `release_claim` | `provider` |
 | `decline` | `provider` |
 | `attest` | `attester` |
 | `dispute` | `funder` |
@@ -458,6 +459,7 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | `set_attestation_cap` | `admin` |
 | `set_dispute_window_bounds` | `admin` |
 | `set_max_escrow_per_provider` | `admin` |
+| `set_presence_threshold` | `admin` |
 | `schedule_max_amount` | `admin` |
 | `activate_max_amount` | none (permissionless) |
 | `propose_admin` | `admin` |
@@ -478,6 +480,8 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | `next_voucher_id` | none (view) |
 | `quote` | none (view) |
 | `escrow_summary` | none (view) |
+| `voucher_summary` | none (view) |
+| `get_storage_version` | none (view) |
 | `version` | none (view) |
 
 `settle` and `refund` are the two permissionless rows, and that is the point:
@@ -560,7 +564,19 @@ rejects the voucher's own provider even if it holds that role.
 |  |  | 29 | `InvalidPresenceProof` |
 |  |  | 30 | `NoPresenceCommitment` |
 |  |  | 31 | `InvalidDisputeWindow` |
+|  |  | 32 | `PresenceCommitmentRequired` |
+|  |  | 33 | `InvalidPresenceThreshold` |
+|  |  | 34 | `TokenAmountMismatch` |
 |  |  | 35 | `AmountAboveMaxPrice` |
+|  |  | 36 | `SelfFunded` |
+|  |  | 37 | `AmountExceedsMax` |
+|  |  | 38 | `InvalidMaxAmount` |
+|  |  | 39 | `MaxAmountNoticeTooShort` |
+|  |  | 40 | `NoPendingMaxAmount` |
+|  |  | 41 | `MaxAmountChangeNotReady` |
+|  |  | 42 | `PriceChanged` |
+|  |  | 43 | `InvalidResponseCode` |
+|  |  | 44 | `DisputeAlreadyResponded` |
 
 ### Events
 
@@ -582,6 +598,8 @@ rejects the voucher's own provider even if it holds that role.
 | `attestation_cap_changed` | `admin` | `cap` |
 | `dispute_window_bounds_changed` | `admin` | `min`, `max` |
 | `escrow_cap_changed` | `admin` | `max` |
+| `presence_threshold_changed` | `admin` | `threshold` |
+| `claim_released` | `provider` | `voucher_id` |
 `admin_proposed` and `admin_changed` are shared from `sci-common`; see the [shared events](#shared-events-sci-common) table below.
 
 > The table is checked against the `#[contractevent]` structs in `contracts/voucher/src/events.rs` by `event_table_in_the_docs_matches_the_source`; adding, renaming or moving a field fails that test until the table is updated in the same change.
@@ -898,7 +916,9 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | 10 | `AlreadyMatched` | 23 | `ServiceUnavailable` |
 | 11 | `SelfMatchNotAllowed` | 24 | `MatchTooSmall` |
 | 12 | `CountryNotEligible` | 25 | `MathOverflow` |
-| 13 | `ServiceNotEligible` | 26 | `NoPendingAdmin` |
+| 13 | `ServiceNotEligible` | 26 | `CapExceeded` |
+|  |  | 27 | `NoPendingAdmin` |
+|  |  | 28 | `CampaignNotActive` |
 
 ### Events
 
