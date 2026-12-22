@@ -1,7 +1,10 @@
 use sci_common as common;
 use soroban_sdk::{Address, Env, String, Vec};
 
-use crate::types::{DataKey, Provider, ProviderStatus, RegistryError, ServiceItem};
+use crate::types::{
+    Category, DataKey, Provider, ProviderStatus, ProviderVerificationStats, RegistryError,
+    ServiceItem,
+};
 
 /// Most providers one `list_providers` call may return.
 ///
@@ -283,4 +286,163 @@ pub(crate) fn list_providers_by_country(
         }
     }
     out
+}
+
+/// Number of providers currently in `status`.
+pub(crate) fn read_status_count(env: &Env, status: ProviderStatus) -> u32 {
+    let key = DataKey::StatusCount(status);
+    match env.storage().persistent().get::<_, u32>(&key) {
+        Some(count) => {
+            common::extend_persistent(env, &key);
+            count
+        }
+        None => 0,
+    }
+}
+
+fn write_status_count(env: &Env, status: ProviderStatus, count: u32) {
+    let key = DataKey::StatusCount(status);
+    env.storage().persistent().set(&key, &count);
+    common::extend_persistent(env, &key);
+}
+
+/// Adds one provider to a status count. Saturating rather than wrapping: the
+/// count is a view, and a wrapped count would be actively misleading.
+pub(crate) fn increment_status_count(env: &Env, status: ProviderStatus) {
+    let count = read_status_count(env, status).saturating_add(1);
+    write_status_count(env, status, count);
+}
+
+/// Removes one provider from a status count, never below zero.
+pub(crate) fn decrement_status_count(env: &Env, status: ProviderStatus) {
+    let count = read_status_count(env, status).saturating_sub(1);
+    write_status_count(env, status, count);
+}
+
+/// Total number of attesters in the index.
+pub(crate) fn read_attester_count(env: &Env) -> u32 {
+    match env
+        .storage()
+        .persistent()
+        .get::<_, u32>(&DataKey::AttesterCount)
+    {
+        Some(count) => {
+            common::extend_persistent(env, &DataKey::AttesterCount);
+            count
+        }
+        None => 0,
+    }
+}
+
+pub(crate) fn write_attester_count(env: &Env, count: &u32) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::AttesterCount, count);
+    common::extend_persistent(env, &DataKey::AttesterCount);
+}
+
+pub(crate) fn read_attester_at(env: &Env, index: u32) -> Option<Address> {
+    let key = DataKey::AttesterAt(index);
+    match env.storage().persistent().get::<_, Address>(&key) {
+        Some(addr) => {
+            common::extend_persistent(env, &key);
+            Some(addr)
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn write_attester_at(env: &Env, index: u32, addr: &Address) {
+    let key = DataKey::AttesterAt(index);
+    env.storage().persistent().set(&key, addr);
+    common::extend_persistent(env, &key);
+}
+
+pub(crate) fn remove_attester_at(env: &Env, index: u32) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::AttesterAt(index));
+}
+
+/// Attesters in addition order, paged by `start` and `limit` (capped like
+/// the provider list).
+pub(crate) fn list_attesters(env: &Env, start: u32, limit: u32) -> Vec<Address> {
+    let mut out = Vec::new(env);
+    let total = read_attester_count(env);
+    let Some((start, end)) = common::page_bounds(start, limit, total, MAX_PROVIDERS_PAGE) else {
+        return out;
+    };
+    for index in start..end {
+        if let Some(addr) = read_attester_at(env, index) {
+            out.push_back(addr);
+        }
+    }
+    out
+}
+
+/// One catalogue category, if it exists.
+pub(crate) fn read_category(env: &Env, code: u32) -> Option<Category> {
+    let key = DataKey::Category(code);
+    match env.storage().persistent().get::<_, Category>(&key) {
+        Some(category) => {
+            common::extend_persistent(env, &key);
+            Some(category)
+        }
+        None => None,
+    }
+}
+
+pub(crate) fn write_category(env: &Env, category: &Category) {
+    let key = DataKey::Category(category.code);
+    env.storage().persistent().set(&key, category);
+    common::extend_persistent(env, &key);
+}
+
+/// Whether new services must use an active catalogue category.
+pub(crate) fn read_category_gate(env: &Env) -> bool {
+    match env
+        .storage()
+        .instance()
+        .get::<_, bool>(&DataKey::CategoryGate)
+    {
+        Some(enabled) => {
+            extend_instance(env);
+            enabled
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn write_category_gate(env: &Env, enabled: bool) {
+    env.storage()
+        .instance()
+        .set(&DataKey::CategoryGate, &enabled);
+    extend_instance(env);
+}
+
+/// A provider's verification history; the zero/Bronze default when no
+/// outcome has been recorded yet.
+pub(crate) fn read_verification_stats(env: &Env, provider: &Address) -> ProviderVerificationStats {
+    let key = DataKey::VerificationStats(provider.clone());
+    match env
+        .storage()
+        .persistent()
+        .get::<_, ProviderVerificationStats>(&key)
+    {
+        Some(stats) => {
+            common::extend_persistent(env, &key);
+            stats
+        }
+        None => ProviderVerificationStats::default(),
+    }
+}
+
+pub(crate) fn write_verification_stats(
+    env: &Env,
+    provider: &Address,
+    stats: &ProviderVerificationStats,
+) {
+    let key = DataKey::VerificationStats(provider.clone());
+    env.storage().persistent().set(&key, stats);
+    common::extend_persistent(env, &key);
 }

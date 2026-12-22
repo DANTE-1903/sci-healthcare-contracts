@@ -80,6 +80,17 @@ pub struct Provider {
     pub verification_evidence: Option<BytesN<32>>,
 }
 
+pub enum ProviderVerificationTier { Bronze = 0, Silver = 1, Gold = 2 }
+
+pub enum ProviderOutcome { Attested = 0, Disputed = 1 }
+
+pub struct ProviderVerificationStats {
+    pub attestation_count: u32,
+    pub dispute_count: u32,
+    pub tier: ProviderVerificationTier,
+    pub updated_at: u64,       // 0 before any outcome is recorded
+}
+
 pub struct RegistrationDepositConfig {
     pub token: Address,
     pub amount: i128,
@@ -102,10 +113,20 @@ pub struct ServiceItem {
 | Function | Parameters | Returns | Auth | Errors |
 | --- | --- | --- | --- | --- |
 | `initialize` | `admin: Address` | `()` | once | `AlreadyInitialized` |
-| `register_provider` | `owner, name, country` | `()` | `owner` | `EmptyName`, `InvalidCountry`, `ProviderExists` |
-| `set_provider_status` | `caller, provider_addr, status` | `()` | `caller` | `NotAuthorized`, `ProviderNotFound` |
+| `set_registration_deposit` | `admin, token, amount, fee_account` | `()` | `admin` | `NotAuthorized`, `InvalidDepositAmount` |
+| `registration_deposit` | — | `Option<RegistrationDepositConfig>` | view | — |
+| `register_provider` | `owner, name, country, category` | `()` | `owner` | `EmptyName`, `ValueTooLong`, `InvalidCountry`, `ProviderExists`, `TokenTransferFailed`, `TokenAmountMismatch` |
+| `update_provider` | `owner, name, country` | `()` | `owner` | `EmptyName`, `ValueTooLong`, `InvalidCountry`, `ProviderNotFound` |
+| `update_provider_category` | `provider_addr, category` | `()` | `provider_addr` | `ProviderNotFound` |
+| `set_provider_status` | `caller, provider_addr, status, reason_code` | `()` | `caller` | `NotAuthorized`, `MissingReasonCode`, `ProviderNotFound`, `InvalidTransition`, `TokenTransferFailed`, `TokenAmountMismatch` |
+| `set_verification_evidence` | `admin, provider_addr, evidence_hash` | `()` | `admin` | `NotAuthorized`, `ProviderNotFound` |
+| `retire` | `owner, reason_code` | `()` | `owner` | `ProviderNotFound`, `InvalidTransition`, `TokenTransferFailed`, `TokenAmountMismatch` |
+| `add_category` | `admin, code, label` | `()` | `admin` | `NotAuthorized`, `EmptyName`, `ValueTooLong`, `CategoryExists` |
+| `deprecate_category` | `admin, code` | `()` | `admin` | `NotAuthorized`, `UnknownCategory`, `CategoryDeprecated` |
+| `set_category_gate` | `admin, enabled` | `()` | `admin` | `NotAuthorized` |
+| `record_provider_outcome` | `caller, provider_addr, outcome` | `ProviderVerificationStats` | `caller` | `NotAuthorized`, `ProviderNotFound`, `MathOverflow` |
 | `upsert_service` | `provider_addr, code, label, price` | `()` | `provider_addr` | `InvalidPrice`, `EmptyName`, `ProviderNotActive`, `PriceIncreaseNeedsNotice` |
-| `schedule_service_price` | `provider_addr, code, price, effective_at` | `()` | `provider_addr` | `InvalidPrice`, `ProviderNotActive`, `ServiceNotFound`, `PriceNoticeTooShort` |
+| `schedule_service_price` | `provider_addr, code, price, effective_at, confirm_large_change` | `()` | `provider_addr` | `InvalidPrice`, `ProviderNotActive`, `ServiceNotFound`, `LargePriceJumpNeedsConfirmation`, `PriceNoticeTooShort` |
 | `remove_service` | `provider_addr, code` | `()` | `provider_addr` | `ServiceNotFound` |
 | `set_service_available` | `provider_addr, code, available: bool` | `()` | `provider_addr` | `ServiceNotFound` |
 | `set_capacity` | `provider_addr, max_outstanding: u32` | `()` | `provider_addr` | `ProviderNotFound` |
@@ -121,6 +142,11 @@ pub struct ServiceItem {
 | `provider_counts` | — | `(u32, u32, u32)` | view | — |
 | `providers_in` | `country: String, start, limit: u32` | `Vec<Provider>` | view | — |
 | `is_active_provider` | `provider_addr` | `bool` | view | — |
+| `get_provider_country` | `provider_addr` | `String` | view | — |
+| `get_category` | `code` | `Category` | view | `UnknownCategory` |
+| `is_category_active` | `code` | `bool` | view | — |
+| `get_provider_verification_stats` | `provider_addr` | `ProviderVerificationStats` | view | `ProviderNotFound` |
+| `get_provider_verification_tier` | `provider_addr` | `ProviderVerificationTier` | view | `ProviderNotFound` |
 | `get_service` | `provider_addr, code` | `ServiceItem` | view | `ServiceNotFound` |
 | `get_services` | `provider_addr, codes: Vec<u32>` | `Vec<ServiceItem>` | view | — |
 | `get_service_price` | `provider_addr, code` | `i128` | view | — |
@@ -148,6 +174,20 @@ Provider-chosen service codes are free-form `u32`s, so the same code can mean di
 When the gate is on, `upsert_service` rejects a **new** service whose code is unknown (`UnknownCategory`) or deprecated (`CategoryDeprecated`). Services listed before the gate was enabled, and price updates on them, are unaffected.
 
 Seeded categories (`scripts/seed.sh`): 1 Consultation, 2 Laboratory, 3 Imaging, 4 Medication, 5 Procedure, 6 Dental, 7 Vision. They are intentionally coarse and never name a condition or test result; see [privacy](../protocol/privacy.md).
+
+### Provider verification tiers
+
+Every registered provider starts at **Bronze**. The admin or a verifier records each attestation and dispute outcome with `record_provider_outcome(caller, provider, outcome)`, which stores the counts on chain as `ProviderVerificationStats` and recomputes the tier:
+
+| Tier | Attestations | Dispute share of all recorded outcomes |
+| --- | --- | --- |
+| Bronze | any (the starting tier) | any |
+| Silver | at least 10 | at most 10% (1,000 bps) |
+| Gold | at least 50 | at most 5% (500 bps) |
+
+A dispute can demote a provider and further attestations can earn the tier back; the tier is always derived from the stored counts, never granted directly. `get_provider_verification_tier` reads the tier and `get_provider_verification_stats` the counts behind it. An unregistered address is `ProviderNotFound`, never a misleading Bronze. Each recorded outcome emits `provider_tier_changed` (topics `provider`, `caller`; data `outcome`, `attestation_count`, `dispute_count`, `tier`), so the indexer needs `provider_tier_changed: ['provider', 'caller']` in `TOPIC_FIELDS` in `sci-healthcare-backend/src/stellar/events.ts`.
+
+The registry holds no voucher address and cannot observe attestations or disputes by itself, so recording each outcome is an admin/verifier step. That step is the seam a future voucher-to-registry call would replace; until then a tier is only as current as the outcomes recorded.
 
 `get_service_price` returns `0` when the service is absent or inactive. It exists so `voucher` can validate pricing over an interface of primitives only, without the two contracts sharing types.
 
@@ -204,7 +244,11 @@ Every public function, with the exact signer it demands — no signature that is
 | `set_registration_deposit` | `admin` |
 | `registration_deposit` | none (view) |
 | `register_provider` | `owner` |
+| `update_provider` | `owner` |
+| `update_provider_category` | `provider_addr` |
 | `set_provider_status` | `caller` |
+| `set_verification_evidence` | `admin` |
+| `retire` | `owner` |
 | `upsert_service` | `provider_addr` |
 | `schedule_service_price` | `provider_addr` |
 | `remove_service` | `provider_addr` |
@@ -216,13 +260,22 @@ Every public function, with the exact signer it demands — no signature that is
 | `remove_verifier` | `admin` |
 | `propose_admin` | `admin` |
 | `accept_admin` | `new_admin` |
+| `add_category` | `admin` |
+| `deprecate_category` | `admin` |
+| `set_category_gate` | `admin` |
+| `record_provider_outcome` | `caller` |
+| `providers_in` | none (view) |
 | `get_admin` | none (view) |
 | `get_pending_admin` | none (view) |
 | `get_provider` | none (view) |
 | `list_providers` | none (view) |
 | `provider_counts` | none (view) |
-| `providers_in` | none (view) |
 | `is_active_provider` | none (view) |
+| `get_provider_country` | none (view) |
+| `get_category` | none (view) |
+| `is_category_active` | none (view) |
+| `get_provider_verification_stats` | none (view) |
+| `get_provider_verification_tier` | none (view) |
 | `get_service` | none (view) |
 | `get_services` | none (view) |
 | `get_service_price` | none (view) |
@@ -257,10 +310,17 @@ A signer is not the same as a role: `admin` must be the stored admin **and** sig
 | 15 | `LargePriceJumpNeedsConfirmation` |
 | 16 | `MissingReasonCode` |
 | 17 | `ValueTooLong` |
+| 18 | `InvalidDepositAmount` |
+| 19 | `TokenTransferFailed` |
+| 20 | `TokenAmountMismatch` |
+| 21 | `MathOverflow` |
+| 90 | `UnknownCategory` |
+| 91 | `CategoryDeprecated` |
+| 92 | `CategoryExists` |
 
 ### Events
 
-`provider_registered`, `provider_status_changed`, `service_upserted`, `service_removed`, `service_price_scheduled` (topics `provider`, `code`; data `price`, `effective_at`), `service_availability_changed` (topics `provider`, `code`; data `available`), `capacity_changed` (topic `provider`; data `max_outstanding`), `attester_added`, `attester_removed`, `verifier_added`, `verifier_removed`, `admin_changed`, `initialized`
+`provider_registered`, `provider_updated`, `provider_category_changed`, `provider_status_changed`, `verification_evidence_set`, `provider_tier_changed` (topics `provider`, `caller`; data `outcome`, `attestation_count`, `dispute_count`, `tier`), `service_upserted`, `service_removed`, `service_price_scheduled` (topics `provider`, `code`; data `price`, `effective_at`), `service_availability_changed` (topics `provider`, `code`; data `available`), `capacity_changed` (topic `provider`; data `max_outstanding`), `attester_added`, `attester_removed`, `verifier_added`, `verifier_removed`, `admin_proposed`, `admin_changed`, `initialized`
 
 ---
 

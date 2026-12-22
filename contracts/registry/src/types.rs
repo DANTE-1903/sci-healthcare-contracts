@@ -68,6 +68,73 @@ pub struct Provider {
     pub verification_evidence: Option<BytesN<32>>,
 }
 
+/// Tiered provider verification level.
+///
+/// Every registered provider starts at `Bronze`. `Silver` and `Gold` are
+/// earned from the attestation and dispute history recorded in
+/// `ProviderVerificationStats`; see `Registry::record_provider_outcome` for
+/// the thresholds. New tiers are added, never renumbered.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProviderVerificationTier {
+    Bronze = 0,
+    Silver = 1,
+    Gold = 2,
+}
+
+/// One recorded verification outcome for a provider.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderOutcome {
+    /// Care was attested as delivered.
+    Attested = 0,
+    /// A funder dispute was recorded against the provider.
+    Disputed = 1,
+}
+
+/// Attestation/dispute history behind a provider's verification tier.
+///
+/// Stored separately from `Provider` so adding tiers does not change the
+/// provider record layout. A provider with no recorded outcomes reads as
+/// zero counts, `Bronze`, and `updated_at = 0`.
+#[contracttype]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderVerificationStats {
+    pub attestation_count: u32,
+    pub dispute_count: u32,
+    pub tier: ProviderVerificationTier,
+    pub updated_at: u64,
+}
+
+impl Default for ProviderVerificationStats {
+    fn default() -> Self {
+        Self {
+            attestation_count: 0,
+            dispute_count: 0,
+            tier: ProviderVerificationTier::Bronze,
+            updated_at: 0,
+        }
+    }
+}
+
+/// Terms of the registration deposit held for a pending provider.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegistrationDepositConfig {
+    pub token: Address,
+    pub amount: i128,
+    pub fee_account: Address,
+}
+
+/// One coarse service category in the admin-managed catalogue.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Category {
+    pub code: u32,
+    pub label: String,
+    pub active: bool,
+}
+
 /// Category of a care provider in the registry.
 #[contracttype]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +210,18 @@ pub enum DataKey {
     /// insertion order. Uses swap-and-pop on removal so reads stay O(1).
     CountryAt(String, u32),
     Verifier(Address),
+    /// Deposit terms for future registrations.
+    RegistrationDepositConfig,
+    /// Deposit terms recorded for one pending provider.
+    RegistrationDeposit(Address),
+    /// Number of providers currently in one lifecycle status.
+    StatusCount(ProviderStatus),
+    /// One service category in the catalogue.
+    Category(u32),
+    /// Whether new services must use an active catalogue category.
+    CategoryGate,
+    /// Attestation/dispute history and tier for one provider.
+    VerificationStats(Address),
 }
 
 #[contracterror]
@@ -165,6 +244,14 @@ pub enum RegistryError {
     /// `upsert_service` may lower a listed price at once, but a rise has to
     /// go through `schedule_service_price`.
     PriceIncreaseNeedsNotice = 13,
+    InvalidTransition = 14,
+    LargePriceJumpNeedsConfirmation = 15,
+    MissingReasonCode = 16,
+    ValueTooLong = 17,
+    InvalidDepositAmount = 18,
+    TokenTransferFailed = 19,
+    TokenAmountMismatch = 20,
+    MathOverflow = 21,
     UnknownCategory = 90,
     CategoryDeprecated = 91,
     CategoryExists = 92,

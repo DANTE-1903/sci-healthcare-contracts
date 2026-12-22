@@ -44,6 +44,13 @@ Source: `RegistryError` in `contracts/registry/src/types.rs`.
 | 15 | `LargePriceJumpNeedsConfirmation` | The scheduled price is `MAX_PRICE_JUMP` times the current one or more. | Fix the typo, or pass `confirm_large_change = true` if it is intended. |
 | 16 | `MissingReasonCode` | `set_provider_status` was called with `reason_code` 0. | Pass a non-zero reason code from the trust model. |
 | 17 | `ValueTooLong` | A string value exceeded the maximum allowed length (`MAX_NAME_LEN` or `MAX_LABEL_LEN`). | Shorten the provider name or service label. |
+| 18 | `InvalidDepositAmount` | The registration deposit amount was negative. | Pass zero (disabled) or a positive amount. |
+| 19 | `TokenTransferFailed` | The token refused a registration-deposit transfer. | Nothing moved; retry once the freeze is lifted. |
+| 20 | `TokenAmountMismatch` | The token moved a different deposit amount than requested. | Use a standard token such as USDC; the whole call reverted. |
+| 21 | `MathOverflow` | A verification-history counter would overflow. | Report it; the outcome was not recorded. |
+| 90 | `UnknownCategory` | The service category code is not in the catalogue. | Check the code, or have the admin add it. |
+| 91 | `CategoryDeprecated` | The service category has been deprecated. | Pick an active category. |
+| 92 | `CategoryExists` | The service category code is already in the catalogue. | Use the existing category, or pick another code. |
 
 ## voucher
 

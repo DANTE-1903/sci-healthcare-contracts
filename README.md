@@ -290,8 +290,11 @@ KEEPER_SECRET=<funded account seed> npm run keeper -- --watch
 | Function | Auth | Purpose |
 | --- | --- | --- |
 | `initialize(admin)` | once | Sets the administrator |
-| `register_provider(owner, name, country)` | owner | Self-registers a clinic as `Pending` |
-| `set_provider_status(caller, provider, status)` | admin or verifier | `Pending` → `Active` → `Suspended` |
+| `register_provider(owner, name, country, category)` | owner | Self-registers a clinic as `Pending` |
+| `set_provider_status(caller, provider, status, reason_code)` | admin or verifier | `Pending` → `Active` → `Suspended`, with a non-zero reason |
+| `record_provider_outcome(caller, provider, outcome)` | admin or verifier | Records an attestation/dispute and recomputes the Bronze/Silver/Gold tier |
+| `get_provider_verification_tier(provider)` | view | The provider's verification tier |
+| `get_provider_verification_stats(provider)` | view | Attestation/dispute counts behind the tier |
 | `upsert_service(provider, code, label, price)` | provider | Lists a billable service or lowers its price; requires `Active` |
 | `schedule_service_price(provider, code, price, effective_at, confirm_large_change)` | provider | Schedules a price change at least 24 h ahead; a 5× rise needs `confirm_large_change = true` |
 | `remove_service(provider, code)` | provider | Delists a service |

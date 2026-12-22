@@ -61,6 +61,20 @@ pub const PERSISTENT_TTL_EXTEND: u32 = 90 * DAY_IN_LEDGERS;
 /// ledgers covers that day whatever the hour it was first written.
 pub const ATTESTATIONS_TTL: u32 = 2 * DAY_IN_LEDGERS;
 
+/// Bounds of one page of an indexed list, or `None` when the page is empty.
+///
+/// `limit` is capped at `max_page`; `start` is not clamped, so paging past
+/// the end is an empty page rather than a repeat of the last one. The end is
+/// computed without overflowing `u32`, which matters at the boundary values
+/// callers can pass (`start = u32::MAX`, `limit = u32::MAX`).
+pub fn page_bounds(start: u32, limit: u32, total: u32, max_page: u32) -> Option<(u32, u32)> {
+    if limit == 0 || max_page == 0 || start >= total {
+        return None;
+    }
+    let end = start.saturating_add(limit.min(max_page)).min(total);
+    (end > start).then_some((start, end))
+}
+
 /// Failures the shared helpers can report.
 ///
 /// Each contract maps these onto its own `#[contracterror]` type, so the
@@ -168,5 +182,20 @@ mod ttl_doc_tests {
         assert_eq!(PERSISTENT_TTL_THRESHOLD / DAY_IN_LEDGERS, 30);
         assert_eq!(PERSISTENT_TTL_EXTEND / DAY_IN_LEDGERS, 90);
         assert_eq!(ATTESTATIONS_TTL / DAY_IN_LEDGERS, 2);
+    }
+
+    #[test]
+    fn page_bounds_caps_and_handles_boundaries() {
+        assert_eq!(page_bounds(0, 10, 3, 50), Some((0, 3)));
+        assert_eq!(page_bounds(2, 10, 3, 50), Some((2, 3)));
+        assert_eq!(page_bounds(0, u32::MAX, 60, 50), Some((0, 50)));
+        assert_eq!(page_bounds(50, u32::MAX, 60, 50), Some((50, 60)));
+        assert_eq!(page_bounds(0, 0, 60, 50), None);
+        assert_eq!(page_bounds(60, 10, 60, 50), None);
+        assert_eq!(page_bounds(u32::MAX, u32::MAX, u32::MAX, 50), None);
+        assert_eq!(
+            page_bounds(u32::MAX - 1, u32::MAX, u32::MAX, 50),
+            Some((u32::MAX - 1, u32::MAX))
+        );
     }
 }
