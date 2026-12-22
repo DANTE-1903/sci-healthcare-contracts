@@ -243,7 +243,9 @@ const RECEIPT_ERRORS = {
   7: 'NoPendingAdmin',
   8: 'NoPendingMinter',
   9: 'MathOverflow',
-  10: 'BatchTooLarge',
+  10: 'AmountSplitMismatch',
+  11: 'BatchTooLarge',
+  12: 'ProofNotFound',
 };
 
 function describeError(contractId, method, message) {

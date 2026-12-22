@@ -112,6 +112,8 @@ Source: `ReceiptError` in `contracts/receipt/src/lib.rs`.
 | 8 | `NoPendingMinter` | `accept_minter` was called with no minter nomination waiting. | Have the admin call `propose_minter` first. |
 | 9 | `MathOverflow` | A provider's receipt count or total would overflow. | The mint is refused; report it. |
 | 10 | `AmountSplitMismatch` | `fee + net` did not equal `amount`. | The receipt would misstate what the clinic received; mint again with the split the settlement paid. |
+| 11 | `BatchTooLarge` | A `bump` batch named more than 50 receipt ids. | Split the list into batches of at most 50. |
+| 12 | `ProofNotFound` | The receipt was minted before hash-chain proofs existed. | No proof exists for it; read the receipt itself. |
 
 ## faucet (testnet only)
 

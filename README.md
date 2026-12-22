@@ -339,7 +339,10 @@ KEEPER_SECRET=<funded account seed> npm run keeper -- --watch
 | `initialize(admin, minter)` | once | Sets admin and minter |
 | `propose_minter(admin, new_minter)` | admin | Nominates a new voucher contract |
 | `accept_minter(new_minter)` | new_minter | Completes the handover |
-| `mint(minter, voucher_id, beneficiary_ref, provider, service_code, amount)` | minter | Records a settled episode |
+| `mint(minter, voucher_id, beneficiary_ref, provider, service_code, amount, fee, net)` | minter | Records a settled episode and extends the proof hash chain |
+| `get_receipt_proof(voucher_id)` | view | Downloadable hash-chain proof for offline verification |
+| `get_receipt_chain_head()` | view | Current proof-chain head, the offline trust anchor |
+| `verify_receipt_proof(proof)` | view | Recomputes a proof's hash and split |
 | `totals()` | view | Protocol-wide receipt count and total amount paid |
 | `bump(ids)` | none | Extends up to 50 receipt TTLs; anyone can call |
 | `count_for(beneficiary_ref)` | view | Settled episodes for a beneficiary |

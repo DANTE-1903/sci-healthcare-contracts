@@ -621,6 +621,15 @@ pub struct Receipt {
 
 `amount` is the gross value of the vouchers, `fee` the protocol fee taken from it at settlement and `net` what the clinic received: always `net + fee == amount`. A receipt minted before these two fields existed still decodes, with `fee = 0` and `net = amount` — the gross amount was all that layout recorded.
 
+```rust
+pub struct ReceiptProof {
+    pub receipt: Receipt,
+    pub chain_index: u64,          // position in the hash chain, from 0
+    pub previous_hash: BytesN<32>, // previous proof's hash; zero for the first
+    pub receipt_hash: BytesN<32>,  // SHA-256 of the canonical encoding below
+}
+```
+
 ### Functions
 
 | Function | Parameters | Returns | Auth |
@@ -631,6 +640,10 @@ pub struct Receipt {
 | `mint` | `minter, voucher_id, beneficiary_ref, provider, service_code, amount, fee, net` | `()` | `minter` |
 | `get_receipt` | `voucher_id` | `Receipt` | view |
 | `get_receipts` | `ids` | `Vec<Receipt>` | view |
+| `bump` | `ids` | `()` | none (permissionless) |
+| `get_receipt_proof` | `voucher_id` | `ReceiptProof` | view |
+| `get_receipt_chain_head` | — | `BytesN<32>` | view |
+| `verify_receipt_proof` | `proof` | `bool` | view |
 | `count_for` | `beneficiary_ref` | `u32` | view |
 | `provider_stats` | `provider` | `(u32, i128)` | view |
 | `totals` | — | `(u32, i128)` | view |
@@ -641,6 +654,7 @@ pub struct Receipt {
 | `get_minter` | — | `Address` | view |
 | `get_pending_minter` | — | `Option<Address>` | view |
 | `get_admin` | — | `Address` | view |
+| `get_storage_version` | — | `u32` | view |
 | `version` | — | `String` | view |
 
 Only the minter — the voucher contract — may mint. Contract instances are deployed before either is initialised, so the receipt book can name the voucher contract as minter in `initialize`. Changing the minter later is a two-step handover: `propose_minter` then `accept_minter`.
@@ -659,7 +673,24 @@ Receipts are soulbound: there is deliberately no transfer function, so a receipt
 
 **`totals`** returns the protocol-wide `(receipt_count, total_amount)` and is updated atomically by every successful `mint`. Both counters use checked arithmetic and refuse an overflowing mint with `MathOverflow` (#9). On an already-deployed instance, the aggregate starts at zero and counts mints after this change; it does not reconstruct older receipts.
 
-**`bump(ids)`** is permissionless and extends the persistent TTL of existing receipts without changing their fields. Reading each id restores an archived entry before its TTL is extended. It accepts at most `MAX_RECEIPTS_PER_BUMP` (50) ids; larger batches fail with `BatchTooLarge` (#10), and missing ids are ignored. Split larger lists into separate calls.
+**`bump(ids)`** is permissionless and extends the persistent TTL of existing receipts (and their proofs) without changing their fields. Reading each id restores an archived entry before its TTL is extended. It accepts at most `MAX_RECEIPTS_PER_BUMP` (50) ids; larger batches fail with `BatchTooLarge` (#11), and missing ids are ignored. Split larger lists into separate calls.
+
+**Receipt proofs.** Every mint extends a hash chain: `get_receipt_proof(voucher_id)` returns the receipt with its `chain_index`, the `previous_hash` of the receipt minted before it (32 zero bytes for the first proof) and its own `receipt_hash`. The hash is SHA-256 over this exact layout, so a light client can recompute it offline:
+
+```text
+"SCI-RECEIPT-PROOF-V1"   domain separator, ASCII
+chain_index              u64 big-endian
+voucher_id               u64 big-endian
+beneficiary_ref          32 bytes
+provider length          u32 big-endian
+provider                 StrKey bytes (UTF-8)
+service_code             u32 big-endian
+amount, fee, net         i128 big-endian each
+settled_at               u64 big-endian
+previous_hash            32 bytes
+```
+
+`verify_receipt_proof(proof)` runs the same check on chain: the split adds up and the hash recomputes. Offline, a proof is only as trustworthy as the chain head it is checked against — `get_receipt_chain_head()` read from the contract, or a head anchored elsewhere. A self-consistent proof with no trusted head proves internal consistency only, because anyone can fabricate a chain. A receipt minted before proofs existed returns `ProofNotFound` (#12); no proof is fabricated for it. No event changed: `receipt_minted` keeps its layout, and the proof is read with `get_receipt_proof`.
 
 ### Authorisation matrix
 
@@ -677,6 +708,10 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | `get_pending_minter` | none (view) |
 | `get_receipt` | none (view) |
 | `get_receipts` | none (view) |
+| `bump` | none (permissionless) |
+| `get_receipt_proof` | none (view) |
+| `get_receipt_chain_head` | none (view) |
+| `verify_receipt_proof` | none (view) |
 | `count_for` | none (view) |
 | `provider_stats` | none (view) |
 | `totals` | none (view) |
@@ -686,6 +721,7 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | `receipt_uri` | none (view) |
 | `get_minter` | none (view) |
 | `get_admin` | none (view) |
+| `get_storage_version` | none (view) |
 | `version` | none (view) |
 
 ### Errors
@@ -702,6 +738,8 @@ Every public function, with the exact signer it demands. `AUTH_MATRIX` in `contr
 | 8 | `NoPendingMinter` |
 | 9 | `MathOverflow` |
 | 10 | `AmountSplitMismatch` |
+| 11 | `BatchTooLarge` |
+| 12 | `ProofNotFound` |
 
 ### Events
 
