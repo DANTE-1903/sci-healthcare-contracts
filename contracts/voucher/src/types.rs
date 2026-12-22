@@ -223,8 +223,32 @@ pub enum VoucherError {
     /// The chosen dispute window is outside the allowed bounds, or the bounds
     /// themselves are invalid.
     InvalidDisputeWindow = 31,
+    /// The voucher is above the presence threshold but has no commitment.
+    PresenceCommitmentRequired = 32,
+    /// The presence threshold cannot be negative.
+    InvalidPresenceThreshold = 33,
+    /// The token moved a different amount than requested.
+    TokenAmountMismatch = 34,
     /// The amount is more than `MAX_OVERPAY_BPS` above the listed service price.
     AmountAboveMaxPrice = 35,
+    /// A clinic cannot fund its own voucher.
+    SelfFunded = 36,
+    /// The amount exceeds the configured maximum voucher amount.
+    AmountExceedsMax = 37,
+    /// The maximum voucher amount must be positive.
+    InvalidMaxAmount = 38,
+    /// A scheduled maximum amount needs at least 24 hours' notice.
+    MaxAmountNoticeTooShort = 39,
+    /// No maximum-amount change is pending activation.
+    NoPendingMaxAmount = 40,
+    /// The scheduled maximum amount is not yet effective.
+    MaxAmountChangeNotReady = 41,
+    /// The registry price changed between the quote and this call.
+    PriceChanged = 42,
+    /// A dispute response code of zero is reserved for "no response".
+    InvalidResponseCode = 43,
+    /// The clinic already responded to this dispute.
+    DisputeAlreadyResponded = 44,
 }
 
 /// Maps the shared helpers' failures onto this contract's error numbers, so

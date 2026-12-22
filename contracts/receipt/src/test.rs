@@ -2327,3 +2327,55 @@ fn upgrade_and_migrate_receipt() {
     f.client.migrate(&f.admin);
     assert_eq!(f.client.get_storage_version(), 1);
 }
+
+// ----- #460 boundary values -----
+
+#[test]
+fn receipt_amount_boundaries_are_exact() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    assert_eq!(
+        f.client.try_mint(
+            &f.minter,
+            &1u64,
+            &bref(&f.env, 7),
+            &provider,
+            &101u32,
+            &0i128,
+            &0i128,
+            &0i128,
+        ),
+        Err(Ok(ReceiptError::InvalidAmount))
+    );
+
+    f.client.mint(
+        &f.minter,
+        &1u64,
+        &bref(&f.env, 7),
+        &provider,
+        &101u32,
+        &1i128,
+        &0i128,
+        &1i128,
+    );
+    assert_eq!(f.client.totals(), (1, 1));
+
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    f.client.mint(
+        &f.minter,
+        &1u64,
+        &bref(&f.env, 7),
+        &provider,
+        &101u32,
+        &i128::MAX,
+        &i128::MAX,
+        &0i128,
+    );
+    let receipt = f.client.get_receipt(&1u64);
+    assert_eq!(receipt.amount, i128::MAX);
+    assert_eq!(receipt.fee + receipt.net, i128::MAX);
+    assert!(f
+        .client
+        .verify_receipt_proof(&f.client.get_receipt_proof(&1u64)));
+}

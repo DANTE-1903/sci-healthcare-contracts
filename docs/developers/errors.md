@@ -92,9 +92,16 @@ Source: `VoucherError` in `contracts/voucher/src/types.rs`.
 | 32 | `PresenceCommitmentRequired` | The voucher is above the presence threshold but has no commitment. | Fund it with a `presence_commitment`. |
 | 33 | `InvalidPresenceThreshold` | The presence threshold is negative. | Pass zero or a positive threshold. |
 | 34 | `TokenAmountMismatch` | The token moved a different amount than requested (fees or hooks). | Use a standard token such as USDC; the whole call reverted. |
-| 35 | `InvalidResponseCode` | The clinic submitted a dispute response with code 0. | Submit a non-zero response code. |
-| 36 | `DisputeAlreadyResponded` | The clinic already submitted a response to this dispute. | Read the existing response; submitting another is not allowed. |
+| 35 | `AmountAboveMaxPrice` | The amount is more than 20% above the listed service price. | Fund at most the listed price plus 20%. |
+| 36 | `SelfFunded` | A clinic tried to fund its own voucher. | Fund from a different account. |
+| 37 | `AmountExceedsMax` | The amount exceeds the configured maximum voucher amount. | Fund at most the configured maximum. |
+| 38 | `InvalidMaxAmount` | The maximum voucher amount is not positive. | Pass a positive maximum. |
+| 39 | `MaxAmountNoticeTooShort` | A scheduled maximum-amount change has less than 24 hours' notice. | Schedule it further ahead. |
+| 40 | `NoPendingMaxAmount` | No maximum-amount change is waiting. | Schedule a change first. |
+| 41 | `MaxAmountChangeNotReady` | The scheduled maximum amount is not effective yet. | Wait until its effective time. |
 | 42 | `PriceChanged` | The registry price changed between the quote and this call. | Re-quote and sign again; nothing was escrowed. |
+| 43 | `InvalidResponseCode` | The clinic submitted a dispute response with code 0. | Submit a non-zero response code. |
+| 44 | `DisputeAlreadyResponded` | The clinic already submitted a response to this dispute. | Read the existing response; submitting another is not allowed. |
 
 ## receipt
 
@@ -161,4 +168,6 @@ Source: `SponsorError` in `contracts/sponsor/src/types.rs`.
 | 23 | `ServiceUnavailable` | The clinic has paused this service. | Wait until the service is available again. |
 | 24 | `MatchTooSmall` | The match works out to nothing. | Raise the ratio, or match a larger voucher. |
 | 25 | `MathOverflow` | A counter would exceed what the token can represent. | Use smaller amounts; report it. |
-| 26 | `NoPendingAdmin` | `accept_admin` was called with no nomination waiting. | Have the current admin call `propose_admin` first. |
+| 26 | `CapExceeded` | The sponsor has exceeded its per-provider cap. | Match another clinic or raise the cap in the rules. |
+| 27 | `NoPendingAdmin` | `accept_admin` was called with no nomination waiting. | Have the current admin call `propose_admin` first. |
+| 28 | `CampaignNotActive` | The sponsor campaign has not started or has ended. | Match inside the inclusive campaign window. |
