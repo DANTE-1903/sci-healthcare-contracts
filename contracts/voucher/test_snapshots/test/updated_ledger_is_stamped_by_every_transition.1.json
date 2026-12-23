@@ -2127,9 +2127,6 @@
                     "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4"
                   },
                   {
-                    "u64": "1700000000"
-                  },
-                  {
                     "u32": 6
                   },
                   {
@@ -2207,9 +2204,6 @@
                     "u64": "0"
                   },
                   "void",
-                  {
-                    "u64": "0"
-                  },
                   {
                     "u32": 8
                   },
@@ -2289,9 +2283,6 @@
                   },
                   "void",
                   {
-                    "u64": "0"
-                  },
-                  {
                     "u32": 10
                   },
                   {
@@ -2370,9 +2361,6 @@
                   },
                   {
                     "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAITA4"
-                  },
-                  {
-                    "u64": "0"
                   },
                   {
                     "u32": 14
