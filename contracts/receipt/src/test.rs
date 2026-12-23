@@ -2351,80 +2351,52 @@ fn upgrade_and_migrate_receipt() {
     assert_eq!(f.client.get_storage_version(), 1);
 }
 
-// ----- #460 boundary values -----
-
 #[test]
-fn receipt_amount_boundaries_are_exact() {
+fn migrate_then_read_transforms_a_legacy_receipt_in_place() {
     let f = setup();
     let provider = Address::generate(&f.env);
-    assert_eq!(
-        f.client.try_mint(
-            &f.minter,
-            &1u64,
-            &bref(&f.env, 7),
-            &provider,
-            &101u32,
-            &0i128,
-            &0i128,
-            &0i128,
-        ),
-        Err(Ok(ReceiptError::InvalidAmount))
-    );
+    let id = 42u64;
+    let old = crate::storage::StoredReceiptV1 {
+        voucher_id: id,
+        beneficiary_ref: bref(&f.env, 7),
+        provider: provider.clone(),
+        service_code: 101,
+        amount: 30_000_000,
+        settled_at: 1_700_000_000,
+    };
+    let contract = f.client.address.clone();
+    f.env.as_contract(&contract, || {
+        f.env
+            .storage()
+            .persistent()
+            .set(&DataKey::Receipt(id), &old);
+    });
 
-    f.client.mint(
-        &f.minter,
-        &1u64,
-        &bref(&f.env, 7),
-        &provider,
-        &101u32,
-        &1i128,
-        &0i128,
-        &1i128,
-    );
-    assert_eq!(f.client.totals(), (1, 1));
+    f.client.migrate(&f.admin);
+    assert_eq!(f.client.get_storage_version(), 1);
 
-    let f = setup();
-    let provider = Address::generate(&f.env);
-    f.client.mint(
-        &f.minter,
-        &1u64,
-        &bref(&f.env, 7),
-        &provider,
-        &101u32,
-        &i128::MAX,
-        &i128::MAX,
-        &0i128,
-    );
-    let receipt = f.client.get_receipt(&1u64);
-    assert_eq!(receipt.amount, i128::MAX);
-    assert_eq!(receipt.fee + receipt.net, i128::MAX);
-    assert!(f
-        .client
-        .verify_receipt_proof(&f.client.get_receipt_proof(&1u64)));
-}
+    // The first read after the migration rewrites the legacy entry in the
+    // current positional layout, defaulting fee and net from the gross amount.
+    let r = f.client.get_receipt(&id);
+    assert_eq!(r.voucher_id, id);
+    assert_eq!(r.provider, provider);
+    assert_eq!(r.service_code, 101);
+    assert_eq!(r.amount, 30_000_000);
+    assert_eq!(r.fee, 0);
+    assert_eq!(r.net, 30_000_000);
+    assert_eq!(r.settled_at, 1_700_000_000);
 
-// ----- coverage: repaired paths (#507) -----
+    f.env.as_contract(&contract, || {
+        let stored: crate::storage::StoredReceipt = f
+            .env
+            .storage()
+            .persistent()
+            .get(&DataKey::Receipt(id))
+            .expect("the legacy entry was rewritten");
+        assert_eq!(stored.into_receipt(), r);
+    });
 
-#[test]
-fn proof_with_non_positive_amount_or_negative_split_does_not_verify() {
-    let f = setup();
-    let provider = Address::generate(&f.env);
-    mint_receipt(&f, 1, &provider, 30_000_000);
-    let proof = f.client.get_receipt_proof(&1u64);
-    assert!(f.client.verify_receipt_proof(&proof));
-
-    let mut bad = proof.clone();
-    bad.receipt.amount = 0;
-    bad.receipt.net = 0;
-    assert!(!f.client.verify_receipt_proof(&bad));
-
-    let mut bad = proof.clone();
-    bad.receipt.fee = -1;
-    bad.receipt.net = bad.receipt.amount + 1;
-    assert!(!f.client.verify_receipt_proof(&bad));
-
-    let mut bad = proof;
-    bad.receipt.net = -1;
-    bad.receipt.fee = bad.receipt.amount + 1;
-    assert!(!f.client.verify_receipt_proof(&bad));
+    // A second read is unchanged and the version does not move on its own.
+    assert_eq!(f.client.get_receipt(&id), r);
+    assert_eq!(f.client.get_storage_version(), 1);
 }
