@@ -253,11 +253,6 @@ impl SponsorDesk {
             return Err(SponsorError::SelfMatchNotAllowed);
         }
 
-        if (rules.starts_at > 0 && now < rules.starts_at)
-            || (rules.ends_at > 0 && now > rules.ends_at)
-        {
-            return Err(SponsorError::CampaignNotActive);
-        }
         if now.saturating_sub(created_at) < rules.min_voucher_age_secs {
             return Err(SponsorError::VoucherTooNew);
         }
@@ -302,16 +297,12 @@ impl SponsorDesk {
 
         // Enforce per-provider cap if set.
         let current_committed = storage::committed_for_provider(&account, &provider);
-        if rules.cap_per_provider > 0
-            && current_committed
-                .checked_add(match_amount)
-                .is_none_or(|total| total > rules.cap_per_provider)
-        {
+        if rules.cap_per_provider > 0 && current_committed + match_amount > rules.cap_per_provider {
             return Err(SponsorError::CapExceeded);
         }
         // Track the committed value per provider.
         // The total `account.committed` is increased by `record_movement` below.
-        storage::add_committed_for_provider(&mut account, &env, provider.clone(), match_amount)?;
+        storage::add_committed_for_provider(&mut account, &env, provider.clone(), match_amount);
 
         // The matching voucher, funded by this contract and escrowed by the
         // voucher contract.
@@ -567,10 +558,9 @@ impl SponsorDesk {
         if rules.min_voucher_amount < 0 {
             return Err(SponsorError::InvalidRules);
         }
-        // ISO 3166-1 alpha-2 is exactly two ASCII uppercase letters.
+        // ISO 3166-1 alpha-2 is always two characters.
         for country in rules.eligible_countries.iter() {
-            let bytes = country.to_bytes();
-            if bytes.len() != 2 || !bytes.iter().all(|byte| byte.is_ascii_uppercase()) {
+            if country.len() != 2 {
                 return Err(SponsorError::InvalidRules);
             }
         }
@@ -578,26 +568,20 @@ impl SponsorDesk {
         if rules.starts_at > 0 && rules.ends_at > 0 && rules.starts_at > rules.ends_at {
             return Err(SponsorError::InvalidRules);
         }
+        // eligible_providers is bounded; enforce a reasonable cap.
+        if rules.eligible_providers.len() > 20 {
+            return Err(SponsorError::InvalidRules);
+        }
         Ok(())
     }
 
     /// What the sponsor adds for a voucher: their share of the amount, capped.
-    ///
-    /// Split into whole 10,000s and the remainder so a huge amount at a
-    /// small ratio still computes exactly. When the uncapped share would
-    /// overflow, it is certainly above the (positive) cap, so the cap is
-    /// the answer rather than an error.
     fn match_amount(amount: i128, rules: &Rules) -> Result<i128, SponsorError> {
-        if amount < 0 {
-            return Err(SponsorError::InvalidAmount);
-        }
-        let bps = i128::from(rules.match_bps);
-        let whole = (amount / BPS_DENOMINATOR).checked_mul(bps);
-        let remainder = (amount % BPS_DENOMINATOR) * bps / BPS_DENOMINATOR;
-        let share = match whole.and_then(|whole| whole.checked_add(remainder)) {
-            Some(share) => share,
-            None => return Ok(rules.cap_per_voucher),
-        };
+        let share = amount
+            .checked_mul(rules.match_bps as i128)
+            .ok_or(SponsorError::MathOverflow)?
+            .checked_div(BPS_DENOMINATOR)
+            .ok_or(SponsorError::MathOverflow)?;
         Ok(core::cmp::min(share, rules.cap_per_voucher))
     }
 
@@ -708,12 +692,9 @@ impl SponsorDesk {
         let mut refunded = 0i128;
 
         for open in account.open_matches.iter() {
-            let Some(summary) = vouchers.voucher_summary(&open.matched_voucher_id) else {
-                // The voucher contract no longer knows this match; keep it
-                // open rather than guessing whether the money came back.
-                still_open.push_back(open.clone());
-                continue;
-            };
+            let summary = vouchers
+                .voucher_summary(&open.matched_voucher_id)
+                .ok_or(SponsorError::VoucherNotFound)?;
             let provider = summary.2;
             let status = summary.5;
             match status {

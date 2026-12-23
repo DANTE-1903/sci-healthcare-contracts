@@ -5,9 +5,10 @@
 
 pub use sci_common::AdminChanged;
 pub use sci_common::AdminProposed;
+pub use sci_common_upgrade::Upgraded;
 use soroban_sdk::{contractevent, Address, BytesN, String};
 
-use crate::types::{ProviderCategory, ProviderOutcome, ProviderStatus, ProviderVerificationTier};
+use crate::types::{ProviderCategory, ProviderStatus};
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,6 +60,26 @@ pub struct VerificationEvidenceSet {
     #[topic]
     pub provider: Address,
     pub evidence_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerificationExpirySet {
+    #[topic]
+    pub provider: Address,
+    /// Zero means the expiry was cleared.
+    pub expires_at: u64,
+}
+
+/// Fired by `check_verification_expiry` once per `expires_at` cycle, inside
+/// the configured warning window before a provider's verification lapses.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VerificationExpiringSoon {
+    #[topic]
+    pub provider: Address,
+    pub expires_at: u64,
+    pub now: u64,
 }
 
 #[contractevent]
@@ -125,6 +146,36 @@ pub struct AttesterRemoved {
     pub attester: Address,
 }
 
+/// The admin named the voucher contract that may record attester outcomes.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoucherContractSet {
+    #[topic]
+    pub admin: Address,
+    pub voucher: Address,
+}
+
+/// One more attestation for this attester. `attestations` is the new total.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AttestationRecorded {
+    #[topic]
+    pub attester: Address,
+    pub voucher_id: u64,
+    pub attestations: u32,
+}
+
+/// One more dispute upheld against this attester. `disputes_upheld` is the
+/// new total.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisputeUpheldRecorded {
+    #[topic]
+    pub attester: Address,
+    pub voucher_id: u64,
+    pub disputes_upheld: u32,
+}
+
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VerifierAdded {
@@ -137,21 +188,4 @@ pub struct VerifierAdded {
 pub struct VerifierRemoved {
     #[topic]
     pub verifier: Address,
-}
-
-/// A provider outcome was recorded and its verification tier recomputed.
-///
-/// The counts are the provider's totals after this outcome, so an indexer can
-/// maintain the current tier from this event alone.
-#[contractevent]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProviderTierChanged {
-    #[topic]
-    pub provider: Address,
-    #[topic]
-    pub caller: Address,
-    pub outcome: ProviderOutcome,
-    pub attestation_count: u32,
-    pub dispute_count: u32,
-    pub tier: ProviderVerificationTier,
 }

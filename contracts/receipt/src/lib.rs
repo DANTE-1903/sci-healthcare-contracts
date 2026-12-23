@@ -25,8 +25,8 @@ mod storage;
 
 use sci_common as common;
 use soroban_sdk::{
-    contract, contracterror, contractevent, contractimpl, contracttype, Address, Bytes, BytesN,
-    Env, String, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, Address, BytesN, Env,
+    String, Vec,
 };
 
 /// Typed contract events. Field names are part of the public interface:
@@ -53,7 +53,7 @@ pub struct MinterChanged {
 
 pub use sci_common::AdminChanged;
 pub use sci_common::AdminProposed;
-pub use sci_common::Upgraded;
+pub use sci_common_upgrade::Upgraded;
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -118,31 +118,6 @@ pub struct Receipt {
     pub settled_at: u64,
 }
 
-/// A self-contained proof that a receipt is in this book's hash chain.
-///
-/// `receipt_hash` is the SHA-256 of the canonical encoding documented on
-/// `get_receipt_proof`; `previous_hash` is the hash of the receipt minted
-/// before it (32 zero bytes for the first proof), and `chain_index` is its
-/// position in the chain. A light client that trusts a chain head — read
-/// from `get_receipt_chain_head` or anchored elsewhere — can verify a proof
-/// offline and detect any tampering with the receipt fields. A proof on its
-/// own, with no trusted head to compare against, only proves internal
-/// consistency: anyone can fabricate a self-consistent chain.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReceiptProof {
-    pub receipt: Receipt,
-    pub chain_index: u64,
-    pub previous_hash: BytesN<32>,
-    pub receipt_hash: BytesN<32>,
-}
-
-/// How a proof is laid out in storage: `(chain_index, previous_hash,
-/// receipt_hash)`. The receipt itself is already stored under its own key.
-#[contracttype]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StoredReceiptProof(pub u64, pub BytesN<32>, pub BytesN<32>);
-
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -163,17 +138,10 @@ pub enum DataKey {
     /// Running total of the amounts of a provider's receipts: the money side
     /// of the clinic's on-chain track record, read by `provider_stats`.
     ProviderTotal(Address),
-    /// Protocol-wide receipt count, maintained by `mint`.
+    /// Global number of receipts minted.
     TotalCount,
-    /// Protocol-wide total receipt amount, maintained by `mint`.
+    /// Global total amount paid for settled care.
     TotalAmount,
-    /// Hash-chain proof for one receipt, keyed by voucher id.
-    ReceiptProof(u64),
-    /// Hash of the most recently minted receipt proof; absent before the
-    /// first proof, which reads as 32 zero bytes.
-    ChainHead,
-    /// Number of proofs in the hash chain; also the next `chain_index`.
-    ChainLength,
     /// Contract storage layout version for upgrades.
     StorageVersion,
 }
@@ -197,11 +165,9 @@ pub enum ReceiptError {
     /// up would tell a clinic's accounts something the voucher never paid, so
     /// the mint is refused instead of storing it.
     AmountSplitMismatch = 10,
-    /// A `bump` batch named more than `MAX_RECEIPTS_PER_BUMP` ids.
+    /// A `bump` batch exceeded `MAX_RECEIPTS_PER_BUMP`. One call is capped so
+    /// it cannot exceed the host's resource limits; split the ids and retry.
     BatchTooLarge = 11,
-    /// The receipt exists but was minted before hash-chain proofs, so it
-    /// has no proof and none is fabricated for it.
-    ProofNotFound = 12,
 }
 
 /// Maps the shared helpers' failures onto this contract's error numbers, so
@@ -333,9 +299,23 @@ impl ReceiptBook {
             .checked_add(amount)
             .ok_or(ReceiptError::MathOverflow)?;
 
+        let settled_at = env.ledger().timestamp();
+        let receipt = Receipt {
+            voucher_id,
+            beneficiary_ref: beneficiary_ref.clone(),
+            provider: provider.clone(),
+            service_code,
+            amount,
+            fee,
+            net,
+            settled_at,
+        };
+        storage::write_receipt(&env, &receipt);
+
         let count_key = DataKey::Count(beneficiary_ref.clone());
         let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
-        let next_count = count.checked_add(1).ok_or(ReceiptError::MathOverflow)?;
+        env.storage().persistent().set(&count_key, &(count + 1));
+        common::extend_persistent(&env, &count_key);
 
         // Per-provider index, in mint order. A clinic reads its own history
         // from here without an indexer, and two clinics never share a list.
@@ -362,44 +342,6 @@ impl ReceiptBook {
             .checked_add(amount)
             .ok_or(ReceiptError::MathOverflow)?;
 
-        let chain_index: u64 = env
-            .storage()
-            .instance()
-            .get(&DataKey::ChainLength)
-            .unwrap_or(0);
-        let next_chain_length = chain_index
-            .checked_add(1)
-            .ok_or(ReceiptError::MathOverflow)?;
-        let previous_hash: BytesN<32> = env
-            .storage()
-            .instance()
-            .get(&DataKey::ChainHead)
-            .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]));
-
-        let settled_at = env.ledger().timestamp();
-        let receipt = Receipt {
-            voucher_id,
-            beneficiary_ref: beneficiary_ref.clone(),
-            provider: provider.clone(),
-            service_code,
-            amount,
-            fee,
-            net,
-            settled_at,
-        };
-        let receipt_hash = Self::receipt_hash(&env, &receipt, chain_index, &previous_hash);
-
-        storage::write_receipt(&env, &receipt);
-        let proof_key = DataKey::ReceiptProof(voucher_id);
-        env.storage().persistent().set(
-            &proof_key,
-            &StoredReceiptProof(chain_index, previous_hash, receipt_hash.clone()),
-        );
-        common::extend_persistent(&env, &proof_key);
-
-        env.storage().persistent().set(&count_key, &next_count);
-        common::extend_persistent(&env, &count_key);
-
         let provider_entry_key = DataKey::ProviderReceipt(provider.clone(), provider_count);
         env.storage()
             .persistent()
@@ -419,12 +361,6 @@ impl ReceiptBook {
         env.storage()
             .instance()
             .set(&DataKey::TotalAmount, &next_total_amount);
-        env.storage()
-            .instance()
-            .set(&DataKey::ChainHead, &receipt_hash);
-        env.storage()
-            .instance()
-            .set(&DataKey::ChainLength, &next_chain_length);
         common::extend_instance(&env);
 
         ReceiptMinted {
@@ -492,94 +428,26 @@ impl ReceiptBook {
         receipts
     }
 
-    /// Extends the TTL of up to `MAX_RECEIPTS_PER_BUMP` receipts.
+    /// Extends the storage lifetime of a batch of receipts without touching
+    /// their fields.
     ///
-    /// Permissionless: keeping a patient's history alive must not depend on
-    /// an operator. Missing ids are ignored; a batch over the cap fails with
-    /// `BatchTooLarge` and extends nothing, so split larger lists.
-    pub fn bump(env: Env, ids: Vec<u64>) -> Result<(), ReceiptError> {
-        if ids.len() > MAX_RECEIPTS_PER_BUMP {
+    /// Permissionless maintenance: anyone may pay the ledger cost to keep a
+    /// clinic's receipts alive, so a long-lived track record is never archived
+    /// for want of a signer. Unknown ids are skipped, exactly like
+    /// `get_receipts`. A batch larger than `MAX_RECEIPTS_PER_BUMP` is refused
+    /// with `BatchTooLarge` so one call cannot exceed the host's resource
+    /// limits; split the ids and call again.
+    pub fn bump(env: Env, voucher_ids: Vec<u64>) -> Result<(), ReceiptError> {
+        if voucher_ids.len() > MAX_RECEIPTS_PER_BUMP {
             return Err(ReceiptError::BatchTooLarge);
         }
-        for voucher_id in ids.iter() {
-            if storage::read_receipt(&env, voucher_id).is_ok() {
-                common::extend_persistent(&env, &DataKey::Receipt(voucher_id));
-                let proof_key = DataKey::ReceiptProof(voucher_id);
-                if env.storage().persistent().has(&proof_key) {
-                    common::extend_persistent(&env, &proof_key);
-                }
+        for voucher_id in voucher_ids.iter() {
+            let key = DataKey::Receipt(voucher_id);
+            if env.storage().persistent().has(&key) {
+                common::extend_persistent(&env, &key);
             }
         }
         Ok(())
-    }
-
-    /// The downloadable hash-chain proof for one receipt.
-    ///
-    /// The proof is self-contained: the receipt, its position in the chain,
-    /// the previous receipt's hash and its own hash. `receipt_hash` is
-    /// SHA-256 over this exact byte layout, so a light client can recompute
-    /// it with no network access:
-    ///
-    /// ```text
-    /// "SCI-RECEIPT-PROOF-V1"          domain separator, ASCII
-    /// chain_index                     u64 big-endian
-    /// voucher_id                      u64 big-endian
-    /// beneficiary_ref                 32 bytes
-    /// provider length                 u32 big-endian
-    /// provider                        StrKey bytes (UTF-8)
-    /// service_code                    u32 big-endian
-    /// amount, fee, net                i128 big-endian each
-    /// settled_at                      u64 big-endian
-    /// previous_hash                   32 bytes
-    /// ```
-    ///
-    /// A receipt minted before proofs existed has no chain position and
-    /// returns `ProofNotFound` rather than a fabricated proof.
-    pub fn get_receipt_proof(env: Env, voucher_id: u64) -> Result<ReceiptProof, ReceiptError> {
-        let receipt = storage::read_receipt(&env, voucher_id)?;
-        common::extend_persistent(&env, &DataKey::Receipt(voucher_id));
-        let proof_key = DataKey::ReceiptProof(voucher_id);
-        let stored: StoredReceiptProof = env
-            .storage()
-            .persistent()
-            .get(&proof_key)
-            .ok_or(ReceiptError::ProofNotFound)?;
-        common::extend_persistent(&env, &proof_key);
-        Ok(ReceiptProof {
-            receipt,
-            chain_index: stored.0,
-            previous_hash: stored.1,
-            receipt_hash: stored.2,
-        })
-    }
-
-    /// Hash of the most recent receipt proof, or 32 zero bytes before the
-    /// first proof. This is the anchor an offline verifier compares a
-    /// proof's chain against.
-    pub fn get_receipt_chain_head(env: Env) -> BytesN<32> {
-        common::extend_instance(&env);
-        env.storage()
-            .instance()
-            .get(&DataKey::ChainHead)
-            .unwrap_or_else(|| BytesN::from_array(&env, &[0u8; 32]))
-    }
-
-    /// Whether a proof is internally consistent: its split adds up and its
-    /// hash recomputes from its fields and previous hash.
-    ///
-    /// This is the same check a light client runs offline. It does not by
-    /// itself prove the receipt was minted here — that needs the proof's
-    /// chain to reach a trusted `get_receipt_chain_head`.
-    pub fn verify_receipt_proof(env: Env, proof: ReceiptProof) -> bool {
-        let receipt = &proof.receipt;
-        if receipt.amount <= 0 || receipt.fee < 0 || receipt.net < 0 {
-            return false;
-        }
-        if receipt.fee.checked_add(receipt.net) != Some(receipt.amount) {
-            return false;
-        }
-        Self::receipt_hash(&env, receipt, proof.chain_index, &proof.previous_hash)
-            == proof.receipt_hash
     }
 
     /// How many settled care episodes this beneficiary reference has.
@@ -766,38 +634,6 @@ impl ReceiptBook {
     /// comparing wasm hashes.
     pub fn version(env: Env) -> String {
         String::from_str(&env, env!("CARGO_PKG_VERSION"))
-    }
-
-    /// SHA-256 of the canonical proof encoding documented on
-    /// `get_receipt_proof`. The layout is part of the public interface:
-    /// changing it invalidates every proof already downloaded.
-    fn receipt_hash(
-        env: &Env,
-        receipt: &Receipt,
-        chain_index: u64,
-        previous_hash: &BytesN<32>,
-    ) -> BytesN<32> {
-        let mut preimage = alloc::vec::Vec::new();
-        preimage.extend_from_slice(b"SCI-RECEIPT-PROOF-V1");
-        preimage.extend_from_slice(&chain_index.to_be_bytes());
-        preimage.extend_from_slice(&receipt.voucher_id.to_be_bytes());
-        preimage.extend_from_slice(&receipt.beneficiary_ref.to_array());
-        let provider = receipt.provider.to_string();
-        let provider_bytes = provider.to_bytes();
-        let provider_len = provider_bytes.len();
-        preimage.extend_from_slice(&provider_len.to_be_bytes());
-        for byte in provider_bytes.iter() {
-            preimage.push(byte);
-        }
-        preimage.extend_from_slice(&receipt.service_code.to_be_bytes());
-        preimage.extend_from_slice(&receipt.amount.to_be_bytes());
-        preimage.extend_from_slice(&receipt.fee.to_be_bytes());
-        preimage.extend_from_slice(&receipt.net.to_be_bytes());
-        preimage.extend_from_slice(&receipt.settled_at.to_be_bytes());
-        preimage.extend_from_slice(&previous_hash.to_array());
-        env.crypto()
-            .sha256(&Bytes::from_slice(env, &preimage))
-            .into()
     }
 
     fn require_admin(env: &Env, admin: &Address) -> Result<(), ReceiptError> {
