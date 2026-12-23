@@ -33,20 +33,6 @@ pub use ttl::{
     INSTANCE_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND, PERSISTENT_TTL_THRESHOLD,
 };
 
-/// Bounds of one page of an indexed list, or `None` when the page is empty.
-///
-/// `limit` is capped at `max_page`; `start` is not clamped, so paging past
-/// the end is an empty page rather than a repeat of the last one. The end is
-/// computed without overflowing `u32`, which matters at the boundary values
-/// callers can pass (`start = u32::MAX`, `limit = u32::MAX`).
-pub fn page_bounds(start: u32, limit: u32, total: u32, max_page: u32) -> Option<(u32, u32)> {
-    if limit == 0 || max_page == 0 || start >= total {
-        return None;
-    }
-    let end = start.saturating_add(limit.min(max_page)).min(total);
-    (end > start).then_some((start, end))
-}
-
 /// Failures the shared helpers can report.
 ///
 /// Each contract maps these onto its own `#[contracterror]` type, so the

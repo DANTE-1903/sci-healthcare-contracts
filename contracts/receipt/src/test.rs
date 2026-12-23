@@ -110,9 +110,9 @@ fn bump_extends_receipt_ttl_without_changing_fields() {
         &patient,
         &provider,
         &101u32,
-        &30_000_000,
+        &30_000_000i128,
         &0i128,
-        &30_000_000,
+        &30_000_000i128,
     );
     let before = f.client.get_receipt(&1u64);
 
@@ -136,6 +136,154 @@ fn bump_refuses_batches_over_the_limit() {
 
     let err = f.client.try_bump(&ids).err().unwrap().unwrap();
     assert_eq!(err, ReceiptError::BatchTooLarge);
+}
+
+fn mint_receipt(f: &Fixture, voucher_id: u64, provider: &Address, amount: i128) {
+    f.client.mint(
+        &f.minter,
+        &voucher_id,
+        &bref(&f.env, 7),
+        provider,
+        &101u32,
+        &amount,
+        &0i128,
+        &amount,
+    );
+}
+
+#[test]
+fn receipt_proofs_form_a_hash_chain() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    assert_eq!(
+        f.client.get_receipt_chain_head(),
+        BytesN::from_array(&f.env, &[0u8; 32])
+    );
+
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    let first = f.client.get_receipt_proof(&1u64);
+    assert_eq!(first.chain_index, 0);
+    assert_eq!(first.previous_hash, BytesN::from_array(&f.env, &[0u8; 32]));
+    assert_eq!(first.receipt, f.client.get_receipt(&1u64));
+    assert!(f.client.verify_receipt_proof(&first));
+    assert_eq!(f.client.get_receipt_chain_head(), first.receipt_hash);
+
+    mint_receipt(&f, 2, &provider, 12_500_000);
+    let second = f.client.get_receipt_proof(&2u64);
+    assert_eq!(second.chain_index, 1);
+    assert_eq!(second.previous_hash, first.receipt_hash);
+    assert!(f.client.verify_receipt_proof(&second));
+    assert_eq!(f.client.get_receipt_chain_head(), second.receipt_hash);
+}
+
+#[test]
+fn tampered_receipt_proof_does_not_verify() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    let proof = f.client.get_receipt_proof(&1u64);
+    assert!(f.client.verify_receipt_proof(&proof));
+
+    let mut tampered = proof.clone();
+    tampered.receipt.amount += 1;
+    tampered.receipt.net += 1;
+    assert!(!f.client.verify_receipt_proof(&tampered));
+
+    let mut tampered = proof.clone();
+    tampered.receipt.provider = Address::generate(&f.env);
+    assert!(!f.client.verify_receipt_proof(&tampered));
+
+    let mut tampered = proof.clone();
+    tampered.receipt.settled_at += 1;
+    assert!(!f.client.verify_receipt_proof(&tampered));
+
+    let mut tampered = proof.clone();
+    tampered.chain_index += 1;
+    assert!(!f.client.verify_receipt_proof(&tampered));
+
+    let mut tampered = proof.clone();
+    tampered.previous_hash = BytesN::from_array(&f.env, &[9u8; 32]);
+    assert!(!f.client.verify_receipt_proof(&tampered));
+
+    // A split that no longer adds up fails even before the hash is checked.
+    let mut tampered = proof;
+    tampered.receipt.fee += 1;
+    assert!(!f.client.verify_receipt_proof(&tampered));
+}
+
+#[test]
+fn proof_for_unknown_or_pre_proof_receipt_is_not_fabricated() {
+    let f = setup();
+    assert_eq!(
+        f.client
+            .try_get_receipt_proof(&404u64)
+            .err()
+            .unwrap()
+            .unwrap(),
+        ReceiptError::ReceiptNotFound
+    );
+
+    let provider = Address::generate(&f.env);
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    // Simulate a receipt minted before proofs existed.
+    let contract = f.client.address.clone();
+    f.env.as_contract(&contract, || {
+        f.env
+            .storage()
+            .persistent()
+            .remove(&DataKey::ReceiptProof(1));
+    });
+    assert_eq!(
+        f.client
+            .try_get_receipt_proof(&1u64)
+            .err()
+            .unwrap()
+            .unwrap(),
+        ReceiptError::ProofNotFound
+    );
+    // The receipt itself is still readable.
+    assert_eq!(f.client.get_receipt(&1u64).amount, 30_000_000);
+}
+
+#[test]
+fn failed_mint_does_not_advance_the_chain() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    let head = f.client.get_receipt_chain_head();
+
+    // Duplicate voucher id.
+    assert!(f
+        .client
+        .try_mint(
+            &f.minter,
+            &1u64,
+            &bref(&f.env, 7),
+            &provider,
+            &101u32,
+            &10i128,
+            &0i128,
+            &10i128,
+        )
+        .is_err());
+    // Split that does not add up.
+    assert!(f
+        .client
+        .try_mint(
+            &f.minter,
+            &2u64,
+            &bref(&f.env, 7),
+            &provider,
+            &101u32,
+            &10i128,
+            &3i128,
+            &6i128,
+        )
+        .is_err());
+    assert_eq!(f.client.get_receipt_chain_head(), head);
+
+    mint_receipt(&f, 2, &provider, 10);
+    assert_eq!(f.client.get_receipt_proof(&2u64).chain_index, 1);
 }
 
 /// Uploads the smallest wasm the host accepts — a header and the environment
@@ -983,6 +1131,22 @@ const AUTH_MATRIX: &[AuthCase] = &[
         auth: Auth::Free("none (view)"),
     },
     AuthCase {
+        function: "bump",
+        auth: Auth::Free("none (permissionless)"),
+    },
+    AuthCase {
+        function: "get_receipt_proof",
+        auth: Auth::Free("none (view)"),
+    },
+    AuthCase {
+        function: "get_receipt_chain_head",
+        auth: Auth::Free("none (view)"),
+    },
+    AuthCase {
+        function: "verify_receipt_proof",
+        auth: Auth::Free("none (view)"),
+    },
+    AuthCase {
         function: "count_for",
         auth: Auth::Free("none (view)"),
     },
@@ -1017,10 +1181,6 @@ const AUTH_MATRIX: &[AuthCase] = &[
     AuthCase {
         function: "get_admin",
         auth: Auth::Free("none (view)"),
-    },
-    AuthCase {
-        function: "bump",
-        auth: Auth::Free("none (permissionless)"),
     },
     AuthCase {
         function: "get_storage_version",
@@ -1141,6 +1301,18 @@ fn run_case(f: &AuthFixture, function: &str) -> CaseRun {
         "get_receipts" => {
             mint_one(&f.f);
             client.get_receipts(&soroban_sdk::Vec::from_array(env, [1u64, 404u64]));
+        }
+        "get_receipt_proof" => {
+            mint_one(&f.f);
+            client.get_receipt_proof(&1u64);
+        }
+        "get_receipt_chain_head" => {
+            client.get_receipt_chain_head();
+        }
+        "verify_receipt_proof" => {
+            mint_one(&f.f);
+            let proof = client.get_receipt_proof(&1u64);
+            client.verify_receipt_proof(&proof);
         }
         "count_for" => {
             client.count_for(&bref(env, 7));
@@ -2177,4 +2349,82 @@ fn upgrade_and_migrate_receipt() {
     // Admin can migrate
     f.client.migrate(&f.admin);
     assert_eq!(f.client.get_storage_version(), 1);
+}
+
+// ----- #460 boundary values -----
+
+#[test]
+fn receipt_amount_boundaries_are_exact() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    assert_eq!(
+        f.client.try_mint(
+            &f.minter,
+            &1u64,
+            &bref(&f.env, 7),
+            &provider,
+            &101u32,
+            &0i128,
+            &0i128,
+            &0i128,
+        ),
+        Err(Ok(ReceiptError::InvalidAmount))
+    );
+
+    f.client.mint(
+        &f.minter,
+        &1u64,
+        &bref(&f.env, 7),
+        &provider,
+        &101u32,
+        &1i128,
+        &0i128,
+        &1i128,
+    );
+    assert_eq!(f.client.totals(), (1, 1));
+
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    f.client.mint(
+        &f.minter,
+        &1u64,
+        &bref(&f.env, 7),
+        &provider,
+        &101u32,
+        &i128::MAX,
+        &i128::MAX,
+        &0i128,
+    );
+    let receipt = f.client.get_receipt(&1u64);
+    assert_eq!(receipt.amount, i128::MAX);
+    assert_eq!(receipt.fee + receipt.net, i128::MAX);
+    assert!(f
+        .client
+        .verify_receipt_proof(&f.client.get_receipt_proof(&1u64)));
+}
+
+// ----- coverage: repaired paths (#507) -----
+
+#[test]
+fn proof_with_non_positive_amount_or_negative_split_does_not_verify() {
+    let f = setup();
+    let provider = Address::generate(&f.env);
+    mint_receipt(&f, 1, &provider, 30_000_000);
+    let proof = f.client.get_receipt_proof(&1u64);
+    assert!(f.client.verify_receipt_proof(&proof));
+
+    let mut bad = proof.clone();
+    bad.receipt.amount = 0;
+    bad.receipt.net = 0;
+    assert!(!f.client.verify_receipt_proof(&bad));
+
+    let mut bad = proof.clone();
+    bad.receipt.fee = -1;
+    bad.receipt.net = bad.receipt.amount + 1;
+    assert!(!f.client.verify_receipt_proof(&bad));
+
+    let mut bad = proof;
+    bad.receipt.net = -1;
+    bad.receipt.fee = bad.receipt.amount + 1;
+    assert!(!f.client.verify_receipt_proof(&bad));
 }
